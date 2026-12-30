@@ -54,7 +54,7 @@ def default_download_dir():
             except Exception:
                 continue
         return Path("/Downloads/nomm")
-    return Path.home() / "Videos"
+    return Path.home() / "Videos" / "nomm"
 
 
 def default_state_path():
@@ -1471,7 +1471,12 @@ def load_state():
         state["parallel_downloads"] = max(1, min(4, int(state.get("parallel_downloads", 3))))
     except Exception:
         state["parallel_downloads"] = 3
-    if not state.get("download_dir"):
+    saved_dir = state.get("download_dir")
+    old_defaults = {
+        str(Path.home() / "Videos"),
+        str(Path.home() / "Downloads" / "nomm"),
+    }
+    if not saved_dir or saved_dir in old_defaults:
         state["download_dir"] = str(DOWNLOAD_DIR)
     if not state.get("audio_languages"):
         state["audio_languages"] = "en,pt-BR,pt"

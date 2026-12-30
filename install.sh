@@ -129,7 +129,7 @@ uninstall_nomm() {
     rm -f "$HOME/.local/share/nomm/state.json" 2>/dev/null || true
     rmdir "$HOME/.local/share/nomm" 2>/dev/null || true
     say "Removed launcher and state. Your downloaded media and installed packages were left untouched."
-    say "Remove downloads manually if wanted: ~/Videos (Linux), ~/storage/downloads/nomm (Termux), %USERPROFILE%\\Videos (Windows)"
+    say "Remove downloads manually if wanted: ~/Videos/nomm (Linux), ~/storage/downloads/nomm (Termux), %USERPROFILE%\\Videos (Windows)"
 }
 
 if [ "$MODE" = "uninstall" ]; then
@@ -222,5 +222,5 @@ done
 
 say ""
 say "Done. Run: nomm"
-say "Default download folder: ~/Videos (Movies / Series / Anime subfolders)"
+say "Default download folder: ~/Videos/nomm (Movies / Series / Anime subfolders)"
 say "If the command is not found yet, restart your shell or run: export PATH=\"\$HOME/.local/bin:\$PATH\""

@@ -90,5 +90,5 @@ if ($userPath -notlike "*$BinDir*") {
 
 Write-Host ""
 Write-Host "Done. Restart your terminal and run: nomm"
-Write-Host "Default download folder: $env:USERPROFILE\Videos (Movies / Series / Anime subfolders)"
+Write-Host "Default download folder: $env:USERPROFILE\Videos\nomm (Movies / Series / Anime subfolders)"
 Write-Host "Uninstall: remove $InstallDir, $launcher, and the PATH entry; optionally pip uninstall windows-curses requests beautifulsoup4"

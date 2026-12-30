@@ -36,7 +36,7 @@ A personal terminal media browser written in **Python** (curses TUI). It aggrega
 ### Linux — runs `install.sh` (detects apt, dnf/yum, pacman, zypper, apk, xbps, emerge)
 
 ```sh
-git clone <your-repo-url> nomm
+git clone https://github.com/urslart/nomm.git nomm
 cd nomm
 ./install.sh
 nomm
@@ -48,7 +48,7 @@ It installs Python/pip, ffmpeg, mpv, VLC, yt-dlp, Go (best effort), the Python r
 
 ```sh
 pkg install -y python git
-git clone <your-repo-url> nomm
+git clone https://github.com/urslart/nomm.git nomm
 cd nomm
 ./install.sh
 nomm
@@ -61,7 +61,7 @@ On Termux, `install.sh` runs `pkg install` for `python`, `ffmpeg`, `mpv`, `yt-dl
 PowerShell:
 
 ```powershell
-git clone <your-repo-url> nomm
+git clone https://github.com/urslart/nomm.git nomm
 cd nomm
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -92,14 +92,14 @@ python3 -m pip install --user --break-system-packages -r requirements.txt
 
 `Settings → Downloads folder` lets you change this at any time.
 
-- **Linux:** `~/Videos`
-- **Windows:** `%USERPROFILE%\Videos` (`~\Videos`)
+- **Linux:** `~/Videos/nomm`
+- **Windows:** `%USERPROFILE%\Videos\nomm` (`~\Videos\nomm`)
 - **Android / Termux:** `/Downloads/nomm` when that path is available; otherwise `~/storage/downloads/nomm` (`/storage/emulated/0/Downloads/nomm`), then `~/Downloads/nomm`
 
 Inside the download root files are split into:
 
 ```text
-~/Videos/
+~/Videos/nomm/
 ├── Anime/
 │   └── <Title>/Season 1/<Title> - S01E01.mkv
 ├── Movies/
@@ -183,7 +183,7 @@ rm -f ~/.local/bin/nomm              # Linux/macOS
 rm -f "$PREFIX/bin/nomm"             # Termux
 rm -rf ~/.local/share/nomm
 # optional: remove your media downloads
-rm -rf ~/Videos ~/storage/downloads/nomm
+rm -rf ~/Videos/nomm ~/storage/downloads/nomm
 ```
 
 Then optionally remove system packages with your package manager (e.g. `sudo apt remove vlc mpv ffmpeg yt-dlp golang-go python3-pip`, `pkg uninstall mpv ffmpeg yt-dlp golang` on Termux). Python packages: `python3 -m pip uninstall requests beautifulsoup4`.
@@ -196,7 +196,7 @@ Remove-Item -Force "$env:USERPROFILE\.local\bin\nomm.cmd"
 # remove %USERPROFILE%\.local\bin from your user PATH via System Properties if desired
 py -3 -m pip uninstall -y windows-curses requests beautifulsoup4
 # optional: remove downloaded media
-Remove-Item -Recurse -Force "$env:USERPROFILE\Videos\Movies","$env:USERPROFILE\Videos\Series","$env:USERPROFILE\Videos\Anime"
+Remove-Item -Recurse -Force "$env:USERPROFILE\Videos\nomm"
 ```
 
 ## Troubleshooting
