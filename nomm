@@ -1,0 +1,3416 @@
+#!/usr/bin/env python3
+"""nomm — personal terminal media browser (Python edition)."""
+import base64
+import concurrent.futures
+import copy
+import ipaddress
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import textwrap
+import time
+import urllib.parse
+from pathlib import Path
+
+try:
+    import curses
+except ImportError:
+    if os.name == "nt":
+        print("nomm on Windows needs the 'windows-curses' package.\n"
+              "Install it with: py -3 -m pip install -r requirements.txt",
+              file=sys.stderr)
+    raise
+
+import requests
+from bs4 import BeautifulSoup
+
+APP_DIR = Path(__file__).resolve().parent
+IS_WINDOWS = os.name == "nt"
+IS_MACOS = sys.platform == "darwin"
+IS_ANDROID = (sys.platform.startswith("android")
+              or "ANDROID_ROOT" in os.environ
+              or "com.termux" in os.environ.get("PREFIX", "")
+              or bool(os.environ.get("TERMUX_VERSION")))
+
+
+def default_download_dir():
+    if IS_ANDROID:
+        candidates = [
+            Path("/Downloads/nomm"),
+            Path.home() / "storage/downloads/nomm",
+            Path("/storage/emulated/0/Downloads/nomm"),
+            Path.home() / "Downloads/nomm",
+        ]
+        for candidate in candidates:
+            try:
+                if candidate.parent.exists() and os.access(candidate.parent, os.W_OK):
+                    return candidate
+            except Exception:
+                continue
+        return Path("/Downloads/nomm")
+    return Path.home() / "Videos"
+
+
+def default_state_path():
+    if IS_WINDOWS:
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData/Roaming")
+        return Path(base) / "nomm/state.json"
+    return Path.home() / ".local/share/nomm/state.json"
+
+
+STATE_PATH = default_state_path()
+DOWNLOAD_DIR = default_download_dir()
+
+
+def find_executable(name, extra_candidates=()):
+    if os.path.isabs(name) and Path(name).is_file():
+        return name
+    found = shutil.which(name)
+    if found:
+        return found
+    candidates = [Path(p) for p in extra_candidates if p]
+    if IS_WINDOWS:
+        pf = os.environ.get("ProgramFiles", "C:/Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")
+        local = os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))
+        if name.lower() in ("vlc", "vlc.exe"):
+            candidates += [
+                Path(pf) / "VideoLAN/VLC/vlc.exe",
+                Path(pf86) / "VideoLAN/VLC/vlc.exe",
+                Path(local) / "Programs/VideoLAN/VLC/vlc.exe",
+            ]
+        elif name.lower() in ("mpv", "mpv.exe"):
+            candidates += [
+                Path(pf) / "mpv/mpv.exe",
+                Path(local) / "Programs/mpv/mpv.exe",
+                Path.home() / "scoop/shims/mpv.exe",
+            ]
+        elif name.lower() in ("yt-dlp", "yt-dlp.exe"):
+            candidates += [
+                Path(local) / "Microsoft/WinGet/Links/yt-dlp.exe",
+                Path("C:/ProgramData/chocolatey/bin/yt-dlp.exe"),
+                Path.home() / "scoop/shims/yt-dlp.exe",
+            ]
+        elif name.lower() in ("ffmpeg", "ffmpeg.exe"):
+            candidates += [
+                Path(local) / "Microsoft/WinGet/Links/ffmpeg.exe",
+                Path("C:/ProgramData/chocolatey/bin/ffmpeg.exe"),
+                Path.home() / "scoop/shims/ffmpeg.exe",
+            ]
+    elif IS_ANDROID:
+        prefix = Path(os.environ.get("PREFIX", "/data/data/com.termux/files/usr"))
+        candidates += [prefix / "bin" / name, Path("/system/bin") / name]
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def terminate_process(proc, force=False):
+    sig = getattr(signal, "SIGKILL", signal.SIGTERM) if force else signal.SIGTERM
+    if IS_WINDOWS:
+        try:
+            args = ["taskkill", "/PID", str(proc.pid), "/T"]
+            if force:
+                args.append("/F")
+            subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=4)
+        except Exception:
+            pass
+        try:
+            proc.kill() if force else proc.terminate()
+        except Exception:
+            pass
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), sig)
+    except Exception:
+        try:
+            proc.kill() if force else proc.terminate()
+        except Exception:
+            pass
+
+
+def popen_kwargs():
+    if IS_WINDOWS:
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return {"creationflags": flags} if flags else {}
+    return {"start_new_session": True}
+
+UA_BROWSER = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+UA_LINUX = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+UA_4K = UA_BROWSER
+UA_MIRURO = UA_LINUX
+HOSTS_4K = ["https://4khdhub.lol/", "https://4khdhub.fans/",
+            "https://4khdhub.dad/", "https://4khdhub.one/"]
+_PAGE_CACHE = {}
+_MIRROR_CACHE = {}
+
+
+class ProviderError(Exception):
+    pass
+
+
+def session(ua=UA_BROWSER):
+    s = requests.Session()
+    s.headers.update({"User-Agent": ua})
+    return s
+
+
+def collapse(text):
+    return " ".join((text or "").split())
+
+
+def host_of(url):
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return ""
+
+
+def host_matches_brand(host, brand):
+    host = (host or "").lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(".local"):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        pass
+    parts = host.split(".")
+    return len(parts) >= 2 and parts[-2] == brand
+
+
+def is_public_ip(host):
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_global
+
+
+def validate_public_https_page(url):
+    p = urllib.parse.urlsplit(url)
+    host = (p.hostname or "").lower().rstrip(".")
+    if p.scheme != "https" or not host:
+        raise ProviderError("invalid public https url")
+    if host in ("localhost",) or host.endswith((".localhost", ".local", ".internal")):
+        raise ProviderError("invalid public https url")
+    if re.fullmatch(r"[0-9.]+", host) and not is_public_ip(host):
+        raise ProviderError("invalid public https url")
+    return True
+
+
+def normalize_playback_url(raw):
+    raw = raw.strip()
+    try:
+        p = urllib.parse.urlsplit(raw)
+        if not p.scheme or not p.netloc:
+            return None
+        segments = []
+        for seg in p.path.split("/"):
+            segments.append(":".join(urllib.parse.quote(sub, safe="-._~") for sub in seg.split(":")))
+        path = "/".join(segments)
+        return urllib.parse.urlunsplit((p.scheme, p.netloc, path, p.query, p.fragment))
+    except Exception:
+        return None
+
+
+def validate_playback_url(raw):
+    normalized = normalize_playback_url(raw)
+    if not normalized:
+        raise ProviderError("invalid playback url")
+    p = urllib.parse.urlsplit(normalized)
+    host = (p.hostname or "").lower().rstrip(".")
+    path = (p.path or "").lower()
+    if p.scheme != "https" or not host:
+        raise ProviderError("invalid playback url")
+    if host == "localhost" or host.endswith(".local"):
+        raise ProviderError("invalid playback url")
+    if re.fullmatch(r"[0-9.]+", host) and not is_public_ip(host):
+        raise ProviderError("invalid playback url")
+    archives = (".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".apk", ".exe", ".css", ".js")
+    if path.endswith(archives) or "login.php" in path or "logout" in path:
+        raise ProviderError("invalid playback url")
+    if "greenmotors." in host or "greenmountmotors." in host:
+        raise ProviderError("invalid playback url")
+    return normalized
+
+
+# ---------------------------------------------------------------------------
+# 4KHDHub provider
+# ---------------------------------------------------------------------------
+def _selector_item_text(node, selector):
+    child = node.select_one(selector)
+    return collapse(child.get_text(" ")) if child else ""
+
+
+def parse_4k_search(base_url, html):
+    soup = BeautifulSoup(html, "html.parser")
+    base = urllib.parse.urlsplit(base_url)
+    items = []
+    for node in soup.select("a.movie-card"):
+        href = node.get("href")
+        if not href:
+            continue
+        url = urllib.parse.urljoin(base_url, href)
+        p = urllib.parse.urlsplit(url)
+        if p.netloc != base.netloc:
+            continue
+        title = _selector_item_text(node, ".movie-card-title")
+        if not title:
+            continue
+        meta = _selector_item_text(node, ".movie-card-meta")
+        year = ""
+        for tok in re.findall(r"\d{4}", meta):
+            year = tok
+            break
+        series = "-series-" in p.path
+        kind = "Series" if series else "Movies / Series"
+        items.append({
+            "title": title,
+            "subtitle": f"{kind} · 4KHDHub" + (f" · {year}" if year else ""),
+            "url": p.path,
+            "number": None,
+            "provider": "FourKHdHub",
+            "referer": None, "origin": None, "cookie": None, "user_agent": None,
+        })
+    return items
+
+
+def _fetch_4k_site(sess, path):
+    cache_key = path.split("|")[0]
+    cached = _PAGE_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < 60:
+        return cached[1], cached[2]
+    last = None
+    for host in HOSTS_4K:
+        url = urllib.parse.urljoin(host, path.lstrip("/"))
+        try:
+            r = sess.get(url, timeout=20)
+            if r.ok:
+                if len(_PAGE_CACHE) > 30:
+                    _PAGE_CACHE.clear()
+                _PAGE_CACHE[cache_key] = (time.time(), r.url, r.text)
+                return r.url, r.text
+            last = f"4KHDHub {host} returned HTTP {r.status_code}"
+        except Exception as e:
+            last = str(e)
+    raise ProviderError(last or "4KHDHub hosts unavailable")
+
+
+def search_4khdhub(query):
+    sess = session(UA_4K)
+    last = None
+    for host in HOSTS_4K:
+        try:
+            r = sess.get(host, params={"s": query}, timeout=20)
+            if r.ok:
+                return parse_4k_search(r.url, r.text)
+            last = f"4KHDHub {host} returned HTTP {r.status_code}"
+        except Exception as e:
+            last = str(e)
+    raise ProviderError(last or "4KHDHub hosts unavailable")
+
+
+def _parse_episode_number(filename):
+    m = re.search(r"(?i)(?:S0*(\d{1,2})[\s._-]*E0*(\d{1,3})|(\d{1,2})x(\d{1,3}))", filename or "")
+    if not m:
+        return None
+    se = m.group(1) or m.group(3)
+    ep = m.group(2) or m.group(4)
+    if se is None or ep is None:
+        return None
+    return int(se), int(ep)
+
+
+def _quality_label(quality):
+    return f"{quality}p" if quality else "auto"
+
+
+def _release_items(base_title, ident, season, ep, html, number=None):
+    releases = parse_4k_releases(html, season, ep)
+    out = []
+    for idx, rel in enumerate(releases):
+        qlabel = _quality_label(rel["quality"])
+        size = rel.get("size") or ""
+        filename = rel["filename"]
+        if len(filename) > 100:
+            filename = filename[:97] + "…"
+        if season > 0:
+            title = f"{base_title} · S{season}E{ep} · {qlabel}"
+        else:
+            title = f"{base_title} · {qlabel}"
+        subtitle = " · ".join(part for part in (size, filename) if part)
+        out.append({
+            "title": title,
+            "subtitle": subtitle,
+            "url": f"{ident}|{season}|{ep}|{rel['key']}",
+            "number": number,
+            "provider": "FourKHdHub",
+            "release": True,
+            "quality": rel["quality"],
+            "size": size,
+            "size_bytes": rel.get("size_bytes", 0),
+            "filename": filename,
+            "referer": None, "origin": None, "cookie": None, "user_agent": None,
+        })
+    return out
+
+
+def releases_for_4khdhub(show, episode):
+    parts = episode["url"].split("|")
+    ident = parts[0]
+    if not ident.startswith("/") or "://" in ident:
+        raise ProviderError("invalid 4KHDHub title reference")
+    season = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    ep = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    sess = session(UA_4K)
+    _final, html = _fetch_4k_site(sess, ident)
+    items = _release_items(show["title"], ident, season, ep, html, episode.get("number"))
+    if not items:
+        raise ProviderError("4KHDHub returned no releases for this episode")
+    return items
+
+
+def episodes_4khdhub(item):
+    ident = item["url"].split("|")[0]
+    if not ident.startswith("/") or "://" in ident:
+        raise ProviderError("invalid 4KHDHub title reference")
+    sess = session(UA_4K)
+    _final, html = _fetch_4k_site(sess, ident)
+    soup = BeautifulSoup(html, "html.parser")
+    episode_meta = {}
+    for node in soup.select("#episodes .episode-download-item, .episode-download-item"):
+        title = node.select_one(".episode-file-title")
+        if not title:
+            continue
+        filename = collapse(title.get_text(" "))
+        pair = _parse_episode_number(filename)
+        if not pair:
+            continue
+        size = _extract_size_text(node)
+        quality = _detect_quality(filename)
+        bucket = episode_meta.setdefault(pair, [])
+        entry = (quality, size)
+        if entry not in bucket:
+            bucket.append(entry)
+    if episode_meta:
+        out = []
+        for se, ep in sorted(episode_meta):
+            entries = episode_meta[(se, ep)]
+            by_quality = {}
+            for quality, size in entries:
+                by_quality.setdefault(quality, []).append((size, _size_to_bytes(size)))
+            parts = []
+            for quality in sorted(by_quality, reverse=True):
+                label = _quality_label(quality)
+                sized = [item for item in by_quality[quality] if item[0]]
+                if not sized:
+                    text = label
+                else:
+                    sized.sort(key=lambda item: item[1])
+                    if len({item[0] for item in sized}) == 1:
+                        text = f"{label} {sized[0][0]}"
+                    else:
+                        text = f"{label} {sized[0][0]}–{sized[-1][0]}"
+                parts.append(text)
+            summary = " · ".join(parts[:3])
+            if len(parts) > 3:
+                summary += f" +{len(parts) - 3} more"
+            out.append({
+                "title": f"S{se}E{ep}",
+                "subtitle": f"4KHDHub · {summary}" if summary else "4KHDHub",
+                "url": f"{ident}|{se}|{ep}",
+                "number": ep,
+                "provider": "FourKHdHub",
+                "sizes": parts,
+                "referer": None, "origin": None, "cookie": None, "user_agent": None,
+            })
+        return out
+    # Movie: present every available release/quality directly as selectable entries.
+    releases = _release_items(item["title"], ident, 0, 0, html)
+    if releases:
+        return releases
+    return [{
+        "title": item["title"],
+        "subtitle": "Movie · 4KHDHub",
+        "url": f"{ident}|0|0",
+        "number": None,
+        "provider": "FourKHdHub",
+        "referer": None, "origin": None, "cookie": None, "user_agent": None,
+    }]
+
+
+def _detect_quality(filename):
+    m = re.search(r"(?i)(?:^|[^a-z0-9])(2160p|4k|uhd|1440p|1080p|720p|480p|360p)(?:[^a-z0-9]|$)", filename or "")
+    if not m:
+        return 0
+    token = m.group(1).lower()
+    return {"2160p": 2160, "4k": 2160, "uhd": 2160, "1440p": 1440,
+            "1080p": 1080, "720p": 720, "480p": 480, "360p": 360}.get(token, 0)
+
+
+SIZE_RE = re.compile(r"(?i)\b(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB)\b")
+
+
+def _extract_size_text(node):
+    for el in node.select(".badge-size, .badge"):
+        m = SIZE_RE.search(collapse(el.get_text(" ")))
+        if m:
+            return f"{m.group(1)} {m.group(2).upper()}"
+    m = SIZE_RE.search(collapse(node.get_text(" ")))
+    return f"{m.group(1)} {m.group(2).upper()}" if m else ""
+
+
+def _size_to_bytes(text):
+    m = SIZE_RE.search(text or "")
+    if not m:
+        return 0
+    mult = {"KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
+    return int(float(m.group(1)) * mult[m.group(2).upper()])
+
+
+def human_size_bytes(value):
+    try:
+        size = float(value)
+    except Exception:
+        return ""
+    if size <= 0:
+        return ""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+    return ""
+
+
+def _is_archive(value):
+    lower = value.strip().lower()
+    path = re.split(r"[?#]", lower)[0]
+    spaced = lower.replace(".", " ").replace("_", " ").replace("-", " ")
+    return path.endswith((".zip", ".rar", ".7z", ".tar", ".tar.gz", ".tgz", ".gz", ".iso")) \
+        or "complete season" in spaced or "season pack" in spaced
+
+
+def _is_noise_release_mirror(href, label):
+    if _is_archive(href):
+        return True
+    low = (label or "").lower()
+    if any(tok in low for tok in ("how to download", "watch tutorial", "telegram", "trailer")):
+        return True
+    p = urllib.parse.urlsplit(href)
+    host = (p.hostname or "").lower()
+    path = (p.path or "").lower()
+    return host == "t.me" or host.endswith(".t.me") or "telegram." in host \
+        or "/tg/" in path or "/drive/zd/" in path or "logout" in path
+
+
+def parse_4k_releases(html, season, ep):
+    soup = BeautifulSoup(html, "html.parser")
+    if season > 0:
+        nodes = soup.select(".episode-download-item")
+        title_sel = ".episode-file-title"
+    else:
+        nodes = soup.select(".download-item")
+        title_sel = ".file-title"
+    grouped = {}
+    order = []
+    for node in nodes:
+        tnode = node.select_one(title_sel)
+        filename = collapse(tnode.get_text(" ")) if tnode else ""
+        if not filename or _is_archive(filename):
+            continue
+        parsed = _parse_episode_number(filename)
+        if season > 0 and parsed != (season, ep):
+            continue
+        size_text = _extract_size_text(node)
+        links = []
+        for a in node.find_all("a", href=True):
+            href = a["href"]
+            if not href.startswith("https://"):
+                continue
+            if _is_noise_release_mirror(href, collapse(a.get_text(" "))):
+                continue
+            if href not in links:
+                links.append(href)
+        if not links:
+            continue
+        key = re.sub(r"[^a-z0-9]", "", filename.lower())
+        if key not in grouped:
+            grouped[key] = {"key": key, "filename": filename, "quality": _detect_quality(filename),
+                            "size": size_text, "size_bytes": _size_to_bytes(size_text), "links": []}
+            order.append(key)
+        elif size_text and not grouped[key].get("size"):
+            grouped[key]["size"] = size_text
+            grouped[key]["size_bytes"] = _size_to_bytes(size_text)
+        for l in links:
+            if l not in grouped[key]["links"]:
+                grouped[key]["links"].append(l)
+    releases = [grouped[k] for k in order]
+    releases.sort(key=lambda r: (-r["quality"], -r.get("size_bytes", 0), r["filename"]))
+    return releases
+
+
+def _extract_greenmotors_payload(html):
+    needle = "s("
+    idx = 0
+    while True:
+        pos = html.find(needle, idx)
+        if pos < 0:
+            return None
+        rest = html[pos + len(needle):].lstrip()
+        if rest.startswith("'o'"):
+            rest = rest[3:]
+        elif rest.startswith('"o"'):
+            rest = rest[3:]
+        else:
+            idx = pos + len(needle)
+            continue
+        rest = rest.lstrip()
+        if not rest.startswith(","):
+            idx = pos + len(needle)
+            continue
+        rest = rest[1:].lstrip()
+        if not rest or rest[0] not in ("'", '"'):
+            idx = pos + len(needle)
+            continue
+        quote = rest[0]
+        payload = rest[1:]
+        end = payload.find(quote)
+        if end >= 0:
+            return payload[:end]
+        idx = pos + len(needle)
+
+
+def _rot13(text):
+    out = []
+    for c in text:
+        o = ord(c)
+        if 97 <= o <= 122:
+            out.append(chr((o - 97 + 13) % 26 + 97))
+        elif 65 <= o <= 90:
+            out.append(chr((o - 65 + 13) % 26 + 65))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def decode_greenmotors(payload):
+    try:
+        s1 = base64.b64decode(payload).decode()
+        s2 = base64.b64decode(s1).decode()
+        s3 = _rot13(s2)
+        s4 = base64.b64decode(s3).decode()
+        data = json.loads(s4)
+        return base64.b64decode(data["o"]).decode()
+    except Exception:
+        return None
+
+
+def _pixeldrain_api_url(raw):
+    try:
+        p = urllib.parse.urlsplit(raw)
+        host = (p.hostname or "").lower()
+        if not host_matches_brand(host, "pixeldrain"):
+            return None
+        if p.path.startswith("/u/"):
+            ident = p.path[3:].strip("/")
+        elif p.path.startswith("/api/file/"):
+            ident = p.path[len("/api/file/"):].strip("/")
+        else:
+            return None
+        if not ident or not re.fullmatch(r"[A-Za-z0-9_-]+", ident):
+            return None
+        return f"https://{host}/api/file/{ident}?download"
+    except Exception:
+        return None
+
+
+def _extract_script_pixeldrain(html):
+    urls = []
+    for prefix in ("https://pixeldrain.dev/u/", "https://pixeldrain.com/u/",
+                   "https://pixeldrain.dev/api/file/", "https://pixeldrain.com/api/file/"):
+        pos = 0
+        while True:
+            i = html.find(prefix, pos)
+            if i < 0:
+                break
+            cand = html[i:]
+            m = re.match(r"[^\"'\s<\\]+", cand)
+            if m:
+                u = _pixeldrain_api_url(m.group(0))
+                if u and u not in urls:
+                    urls.append(u)
+            pos = i + len(prefix)
+    return urls
+
+
+def _unwrap_watch_online(raw):
+    try:
+        p = urllib.parse.urlsplit(raw)
+    except Exception:
+        return None
+    host = (p.hostname or "").lower()
+    wrapper = host == "pages.dev" or host.endswith(".pages.dev") or \
+        (host_matches_brand(host, "hubcloud") and "/play4u" in (p.path or ""))
+    if not wrapper:
+        return None
+    qs = urllib.parse.parse_qs(p.query)
+    vals = qs.get("u")
+    if not vals:
+        return None
+    b64 = vals[0].strip().rstrip("=")
+    for pad in range(3):
+        try:
+            s = base64.b64decode(b64 + "=" * pad).decode()
+            if s.startswith("https://"):
+                return s
+        except Exception:
+            continue
+    return None
+
+
+def _is_noise_resolver_link(raw, label):
+    try:
+        p = urllib.parse.urlsplit(raw)
+    except Exception:
+        return True
+    host = (p.hostname or "").lower().rstrip(".")
+    path = (p.path or "").lower()
+    if path.endswith((".css", ".js", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+                      ".woff", ".woff2", ".zip", ".rar", ".7z", ".tar", ".gz", ".apk", ".exe")):
+        return True
+    if path in ("", "/"):
+        return True
+    low = (label or "").strip().lower()
+    if low in ("login", "vpn", "idm", "ida") or "watch tutorial" in low or "telegram" in low or "tbox" in low:
+        return True
+    bad_hosts = ("fonts.googleapis.com", "use.fontawesome.com", "cdn.jsdelivr.net",
+                 "one.one.one.one", "snvhost.com", "tinyurl.com", "gamerxyt.com",
+                 "hdhub4u.", "t.me")
+    for bad in bad_hosts:
+        if host == bad or host.endswith("." + bad) or host.startswith(bad):
+            return True
+    if "google.com" in host and path.startswith("/search"):
+        return True
+    if any(x in path for x in ("/drive/admin", "/drive/zd/", "/tg/go", "/play4u")):
+        return True
+    return False
+
+
+def _score_candidate(url, label):
+    value = f"{url} {label}".lower()
+    if any(x in value for x in ("pixel.hubcloud.", "googleusercontent.com", "googlevideo.com",
+                                "cloudflarestorage.com", "r2.dev", "fsl server", "10gbps", "watch online")):
+        return 0
+    if any(x in value for x in ("storage.googleapis.com", "hubcloud.cx/re/", "hubcloud.fans/re/")):
+        return 1
+    if "pixeldrain" in value:
+        return 2
+    if any(x in value for x in ("testzip.php", "vcloud.php", "drive.php", "gpdl.")):
+        return 3
+    return 4
+
+
+def _fetch_text(sess, url, referer=None, timeout=20):
+    headers = {}
+    if referer:
+        headers["Referer"] = referer
+    r = sess.get(url, headers=headers, timeout=timeout)
+    if not r.ok:
+        raise ProviderError(f"HTTP {r.status_code} for {url.split('?')[0]}")
+    return r.text
+
+
+def _resolve_hubcloud(sess, drive_url):
+    p = urllib.parse.urlsplit(drive_url)
+    if p.scheme != "https" or not host_matches_brand(p.hostname, "hubcloud") or not p.path.startswith("/drive/"):
+        raise ProviderError("invalid HubCloud URL")
+    html = _fetch_text(sess, drive_url)
+    soup = BeautifulSoup(html, "html.parser")
+    resolver = soup.select_one(
+        "a#download, a.btn-primary, a.btn-success, a.btn[href*='/download/'], "
+        "a[href*='/download/'], a[href*='gamerxyt.com'], a[href*='hubcloud.php']")
+    if not resolver or not (resolver.get("href") or "").startswith("https://"):
+        raise ProviderError("HubCloud resolver link missing")
+    resolver_url = resolver["href"]
+    validate_public_https_page(resolver_url)
+    rh = _fetch_text(sess, resolver_url, referer=drive_url)
+    candidates = [(_score_candidate(u, "PixelDrain"), u, "PixelDrain") for u in _extract_script_pixeldrain(rh)]
+    soup2 = BeautifulSoup(rh, "html.parser")
+    for a in soup2.find_all("a", href=True):
+        href = a["href"]
+        label = collapse(a.get_text(" "))
+        unwrapped = _unwrap_watch_online(href)
+        if unwrapped:
+            try:
+                valid = validate_playback_url(unwrapped)
+                candidates.append((_score_candidate(valid, "Watch Online"), valid, "Watch Online"))
+                continue
+            except ProviderError:
+                pass
+        if _is_noise_resolver_link(href, label):
+            continue
+        try:
+            valid = validate_playback_url(href)
+        except ProviderError:
+            continue
+        api = _pixeldrain_api_url(valid) or valid
+        candidates.append((_score_candidate(api, label), api, label or "Direct"))
+    candidates.sort(key=lambda c: c[0])
+    out = []
+    for _s, u, label in candidates:
+        if not any(x[0] == u for x in out):
+            out.append((u, label))
+    if not out:
+        raise ProviderError("HubCloud resolver returned no candidates")
+    return out
+
+
+def _resolve_hubdrive(sess, drive_url):
+    p = urllib.parse.urlsplit(drive_url)
+    if p.scheme != "https" or not host_matches_brand(p.hostname, "hubdrive") or not p.path.startswith("/file/"):
+        raise ProviderError("invalid HubDrive URL")
+    html = _fetch_text(sess, drive_url)
+    soup = BeautifulSoup(html, "html.parser")
+    for a in soup.find_all("a", href=True):
+        u = urllib.parse.urlsplit(a["href"])
+        if u.scheme == "https" and host_matches_brand(u.hostname, "hubcloud") and u.path.startswith("/drive/"):
+            return _resolve_hubcloud(sess, a["href"])
+    raise ProviderError("HubDrive HubCloud mirror missing")
+
+
+def _resolve_greenmotors(sess, drive_url):
+    p = urllib.parse.urlsplit(drive_url)
+    if p.scheme != "https" or not (host_matches_brand(p.hostname, "greenmotors") or host_matches_brand(p.hostname, "greenmountmotors")):
+        raise ProviderError("invalid GreenMotors URL")
+    html = _fetch_text(sess, drive_url)
+    payload = _extract_greenmotors_payload(html)
+    if not payload:
+        raise ProviderError("GreenMotors payload missing")
+    target = decode_greenmotors(payload)
+    if not target:
+        raise ProviderError("GreenMotors payload decode failed")
+    if "hubcloud." in target:
+        return _resolve_hubcloud(sess, target)
+    if "hubdrive." in target:
+        return _resolve_hubdrive(sess, target)
+    return [(validate_playback_url(target), "Direct")]
+
+
+def _resolve_mirror(sess, raw):
+    now = time.time()
+    cached = _MIRROR_CACHE.get(raw)
+    if cached and now - cached[0] < 90:
+        return list(cached[1])
+    p = urllib.parse.urlsplit(raw)
+    host = (p.hostname or "").lower()
+    if host_matches_brand(host, "hubcloud"):
+        result = _resolve_hubcloud(sess, raw)
+    elif host_matches_brand(host, "hubdrive"):
+        result = _resolve_hubdrive(sess, raw)
+    elif host_matches_brand(host, "greenmotors") or host_matches_brand(host, "greenmountmotors"):
+        result = _resolve_greenmotors(sess, raw)
+    else:
+        result = [(validate_playback_url(raw), "Direct")]
+    if len(_MIRROR_CACHE) > 120:
+        _MIRROR_CACHE.clear()
+    _MIRROR_CACHE[raw] = (now, list(result))
+    return result
+
+
+def _is_non_media_content_type(ct):
+    ct = (ct or "").lower()
+    return any(x in ct for x in ("text/html", "text/plain", "application/zip", "application/x-zip",
+                                 "application/x-rar", "application/x-7z-compressed",
+                                 "application/json", "application/xml", "text/xml"))
+
+
+def _sniff_non_media(data):
+    if data.startswith(b"PK\x03\x04") or data.startswith(b"PK\x05\x06"):
+        return "ZIP archive"
+    if data.startswith(b"Rar!\x1a\x07"):
+        return "RAR archive"
+    if data.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "7z archive"
+    sample = data[:512].decode("utf-8", "replace").lstrip().lower()
+    if sample.startswith(("<!doctype", "<html", "<head")):
+        return "HTML"
+    if sample.startswith(("<?xml", "<error")):
+        return "XML error"
+    if sample.startswith('{"error"'):
+        return "JSON error"
+    return None
+
+
+def _preflight_4k(sess, url, referer, expected_bytes=None):
+    validate_playback_url(url)
+    try:
+        r = sess.get(url, headers={"Range": "bytes=0-8191", "Referer": referer,
+                                   "User-Agent": UA_4K}, timeout=15, stream=True)
+    except Exception as e:
+        raise ProviderError(str(e))
+    try:
+        if r.status_code >= 400:
+            body = r.text[:300].lower()
+            if "download quota" in body or "downloadquotaexceeded" in body:
+                raise ProviderError("upstream mirror download quota exceeded")
+            raise ProviderError(f"upstream mirror returned HTTP {r.status_code}")
+        cr = r.headers.get("Content-Range", "")
+        if expected_bytes and "/" in cr:
+            try:
+                actual = int(cr.rsplit("/", 1)[-1])
+            except Exception:
+                actual = 0
+            if actual > 0 and abs(actual - expected_bytes) / max(expected_bytes, 1) > 0.05:
+                raise ProviderError(
+                    f"resolved file size {actual} bytes does not match selected release ({expected_bytes} bytes)")
+        final_url = validate_playback_url(r.url)
+        ct = r.headers.get("Content-Type", "").lower()
+        if _is_non_media_content_type(ct):
+            body = r.text[:500].lower()
+            if "download quota" in body or "downloadquotaexceeded" in body:
+                raise ProviderError("upstream mirror download quota exceeded")
+            raise ProviderError(f"invalid media content type: {ct}")
+        chunk = next(r.iter_content(4096), b"")
+        kind = _sniff_non_media(chunk)
+        if kind:
+            raise ProviderError(f"upstream returned {kind} payload instead of video")
+        return final_url
+    finally:
+        r.close()
+
+
+def _attempt_releases_parallel(releases, base_url, timeout=10):
+    q = queue.Queue()
+    tasks = []
+    seen = set()
+    for rel in releases:
+        for mirror in rel["links"][:3]:
+            key = (mirror, rel.get("size_bytes", 0))
+            if key not in seen:
+                seen.add(key)
+                tasks.append(key)
+    tasks = tasks[:10]
+    if not tasks:
+        raise ProviderError("no candidate mirrors")
+    total = len(tasks)
+
+    def worker(mirror, expected_bytes):
+        sess = session(UA_4K)
+        last = "mirror failed"
+        try:
+            candidates = _resolve_mirror(sess, mirror)
+        except Exception as e:
+            q.put(("err", str(e)))
+            return
+        for candidate, _label in candidates[:4]:
+            try:
+                playable = _preflight_4k(sess, candidate, base_url, expected_bytes or None)
+                q.put(("ok", {"url": playable, "referer": base_url, "origin": None,
+                              "cookie": None, "user_agent": UA_4K}))
+                return
+            except Exception as e:
+                last = str(e)
+        q.put(("err", last))
+
+    for mirror, expected_bytes in tasks:
+        threading.Thread(target=worker, args=(mirror, expected_bytes), daemon=True).start()
+    last_error = "no candidate mirrors"
+    finished = 0
+    deadline = time.time() + timeout
+    while finished < total:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        try:
+            status, payload = q.get(timeout=min(remaining, 0.5))
+        except queue.Empty:
+            continue
+        finished += 1
+        if status == "ok":
+            return payload
+        last_error = payload
+    raise ProviderError(last_error)
+
+def resolve_4khdhub(item, episode, quality):
+    parts = episode["url"].split("|")
+    ident = parts[0]
+    if not ident.startswith("/") or "://" in ident:
+        raise ProviderError("invalid 4KHDHub title reference")
+    season = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    ep = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    release_key = parts[3] if len(parts) > 3 and parts[3] else None
+    sess = session(UA_4K)
+    final_url, html = _fetch_4k_site(sess, ident)
+    base_url = f"{urllib.parse.urlsplit(final_url).scheme}://{urllib.parse.urlsplit(final_url).netloc}/"
+    releases = parse_4k_releases(html, season, ep)
+    if not releases:
+        raise ProviderError("4KHDHub returned no playable releases for this title/episode")
+    if release_key:
+        matched = [r for r in releases if r.get("key") == release_key]
+        if matched:
+            releases = matched
+        else:
+            raise ProviderError("selected release is no longer available; go back and reopen the title to refresh the list")
+    desired = {"1080p": 1080, "720p": 720, "480p": 480, "360p": 360}.get(quality, 0)
+
+    def rank(rel):
+        q = rel["quality"]
+        if desired == 0:
+            return (0, -q)
+        if q == desired:
+            return (0, 0)
+        if 0 < q < desired:
+            return (1, desired - q)
+        if q > desired:
+            return (2, q - desired)
+        return (3, 0)
+
+    if not release_key and desired > 0:
+        releases.sort(key=rank)
+    limit = 1 if release_key else 5
+    try:
+        return _attempt_releases_parallel(releases[:limit], base_url, timeout=10)
+    except Exception as e:
+        raise ProviderError(f"4KHDHub: all candidate mirrors failed preflight ({e})")
+
+# ---------------------------------------------------------------------------
+# Miruro provider
+# ---------------------------------------------------------------------------
+def parse_miruro_search(html):
+    i = html.find("items:[")
+    if i < 0:
+        raise ProviderError("Miruro search data was not found in the page")
+    tail = html[i + 7:]
+    j = tail.find("],entityItems:")
+    if j < 0:
+        raise ProviderError("Miruro search format changed")
+    encoded = tail[:j]
+    items = []
+    for chunk in encoded.split('{id:"')[1:]:
+        if '"' not in chunk:
+            continue
+        ident, rest = chunk.split('"', 1)
+        if not ident:
+            continue
+        tpos = rest.find("title:{")
+        if tpos < 0:
+            continue
+        body = rest[tpos + 7:]
+        end = body.find("}")
+        if end >= 0:
+            body = body[:end]
+        title = None
+        for pattern in (r'english:"([^"]*)"', r'romaji:"([^"]*)"', r'native:"([^"]*)"'):
+            m = re.search(pattern, body)
+            if m and m.group(1) and m.group(1) != "null":
+                title = m.group(1)
+                break
+        if not title:
+            continue
+        items.append({"title": title, "subtitle": "Anime · Miruro", "url": ident,
+                      "number": None, "provider": "Miruro",
+                      "referer": None, "origin": None, "cookie": None, "user_agent": None})
+    return items
+
+
+def search_miruro(query):
+    sess = session(UA_MIRURO)
+    r = sess.get("https://miruro.cx/search", params={"q": query}, timeout=20)
+    r.raise_for_status()
+    return parse_miruro_search(r.text)
+
+
+def episodes_miruro(item):
+    sess = session(UA_MIRURO)
+    r = sess.get(f"https://miruro.cx/watch/{item['url']}/x", params={"ep": 1}, timeout=20)
+    r.raise_for_status()
+    vals = sorted({float(m.group(1)) for m in re.finditer(r"(?:[,{;]number:|\.number=)([0-9]+(?:\.[0-9]+)?)", r.text)})
+    if not vals:
+        raise ProviderError("Miruro returned no episode numbers")
+    out = []
+    for n in vals:
+        nums = int(n) if n.is_integer() else n
+        out.append({"title": f"Episode {nums}", "subtitle": "Miruro",
+                    "url": f"{item['url']}|{nums}", "number": n, "provider": "Miruro",
+                    "referer": None, "origin": None, "cookie": None, "user_agent": None})
+    return out
+
+
+def extract_miruro_streams(page, page_url, mode):
+    i = page.find("tracks:[")
+    if i < 0:
+        raise ProviderError("Miruro watch page has no stream tracks")
+    tail = page[i + 8:]
+    j = tail.find("],config:")
+    if j < 0:
+        raise ProviderError("Miruro track data format changed")
+    tracks = tail[:j]
+    preferred = ["dub"] if mode == "dub" else ["ssub", "sub"]
+    stream_re = re.compile(r'url:"([^"]+)"')
+    format_re = re.compile(r'format:"([^"]+)"')
+    ref_re = re.compile(r'Referer:"([^"]+)"')
+    origin_re = re.compile(r'Origin:"([^"]+)"')
+    rejected_ext = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ico", ".vtt", ".srt", ".ass")
+    out = []
+    for wanted in preferred:
+        for track in tracks.split('{track:"')[1:]:
+            if '"' not in track:
+                continue
+            name, body = track.split('"', 1)
+            if name != wanted:
+                continue
+            for server in body.split('{server:"')[1:]:
+                if '"' not in server:
+                    continue
+                _, sbody = server.split('"', 1)
+                rm = ref_re.search(sbody)
+                referer = rm.group(1) if rm else page_url
+                om = origin_re.search(sbody)
+                if om:
+                    origin = om.group(1)
+                else:
+                    try:
+                        p = urllib.parse.urlsplit(referer)
+                        origin = f"{p.scheme}://{p.netloc}"
+                    except Exception:
+                        origin = None
+                for m in stream_re.finditer(sbody):
+                    url = m.group(1).replace("\\u0026", "&").replace("\\/", "/")
+                    local = sbody[m.start():]
+                    obj_end = local.find("}")
+                    local = local[:obj_end] if obj_end >= 0 else local
+                    fm = format_re.search(local)
+                    fmt = fm.group(1).lower() if fm else ""
+                    try:
+                        path = urllib.parse.urlsplit(url).path.lower()
+                    except Exception:
+                        continue
+                    if path.endswith(rejected_ext):
+                        continue
+                    if any(x in fmt for x in ("hls", "mp4")) or path.endswith((".m3u8", ".mp4", ".mpd", ".webm")):
+                        if not any(s["url"] == url for s in out):
+                            out.append({"url": url, "referer": referer, "origin": origin,
+                                        "cookie": None, "user_agent": None})
+            if out:
+                break
+        if out:
+            break
+    if not out:
+        raise ProviderError("Miruro has no playable stream for the selected episode/audio")
+    return out
+
+
+def resolve_miruro(item, episode, mode):
+    ident, ep = episode["url"].split("|", 1)
+    sess = session(UA_MIRURO)
+    page_url = f"https://miruro.cx/watch/{ident}/x?ep={ep}"
+    r = sess.get(page_url, timeout=20)
+    r.raise_for_status()
+    candidates = extract_miruro_streams(r.text, page_url, mode)
+    last_error = ""
+    for cand in candidates:
+        headers = {"User-Agent": UA_MIRURO}
+        if cand["referer"]:
+            headers["Referer"] = cand["referer"]
+        if cand["origin"]:
+            headers["Origin"] = cand["origin"]
+        try:
+            resp = sess.get(cand["url"], headers=headers, timeout=12, stream=True)
+            status = resp.status_code
+            resp.close()
+            if status < 400:
+                return cand
+            last_error = f"HTTP {status}"
+        except Exception as e:
+            last_error = str(e)
+    raise ProviderError(f"Miruro streams failed for this episode ({last_error})")
+
+
+# ---------------------------------------------------------------------------
+# GoAnime bridge, Stremio, M3U, Internet Archive
+# ---------------------------------------------------------------------------
+def _bridge_cmd(args):
+    bridge_dir = APP_DIR / "bridge"
+    binary = bridge_dir / ("nomm-bridge.exe" if IS_WINDOWS else "nomm-bridge")
+    if binary.exists():
+        base = [str(binary)]
+    else:
+        go_exe = find_executable("go")
+        if not go_exe:
+            raise ProviderError("GoAnime requires Go (install 'go' / 'golang' or set NOMM_GO_BRIDGE)")
+        override = os.environ.get("NOMM_GO_BRIDGE")
+        if override and Path(override).is_file():
+            base = [override]
+        else:
+            base = [go_exe, "run", "."]
+    return base + args, bridge_dir
+
+
+def _run_bridge(args, timeout=180):
+    cmd, cwd = _bridge_cmd(args)
+    try:
+        proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        raise ProviderError(f"GoAnime bridge failed to run: {e}")
+    if proc.returncode != 0:
+        raise ProviderError("GoAnime bridge: " + (proc.stderr or proc.stdout).strip())
+    try:
+        return json.loads(proc.stdout)
+    except Exception as e:
+        raise ProviderError(f"GoAnime bridge returned invalid JSON: {e}")
+
+
+def search_goanime(query, mode):
+    results = _run_bridge(["search", query], timeout=30)
+    items = []
+    for row in results:
+        source = str(row.get("source", ""))
+        key = source.lower().replace(" ", "").replace("-", "").replace("_", "")
+        catalog = key in ("startflix", "topcine", "pobreflix", "pomfy", "plutotv")
+        if catalog != (mode == "Movies / Series"):
+            continue
+        label = "Anime" if mode == "Anime" else "Movies / Series"
+        items.append({"title": row.get("title", ""), "subtitle": f"{label} · {source}",
+                      "url": row.get("url", ""), "number": None, "provider": "GoAnime",
+                      "referer": None, "origin": None, "cookie": None, "user_agent": None})
+    return items
+
+
+def episodes_goanime(item):
+    source = item["subtitle"].rsplit(" · ", 1)[-1]
+    entries = _run_bridge(["episodes", source, item["title"], item["url"]])
+    out = []
+    for ep in entries:
+        number = str(ep.get("number", ""))
+        season = ep.get("season", 0) or 0
+        audio = ep.get("audio", "")
+        title = ep.get("title") or f"{'S' + str(season) + ' · ' if season > 0 else ''}Episode {number}"
+        try:
+            num = float(number)
+        except Exception:
+            num = None
+        out.append({"title": title, "subtitle": f"Episode {number} · {source}",
+                    "url": f"{season}|{audio}|{ep.get('url', '')}", "number": num,
+                    "provider": "GoAnime", "referer": None, "origin": None,
+                    "cookie": None, "user_agent": None})
+    return out
+
+
+def resolve_goanime(item, episode, quality, mode):
+    source = item["subtitle"].rsplit(" · ", 1)[-1]
+    if episode.get("number") is None:
+        raise ProviderError("episode number missing")
+    number = episode["number"]
+    number_str = str(int(number)) if float(number).is_integer() else str(number)
+    parts = episode["url"].split("|", 2)
+    season = parts[0] if len(parts) > 0 else "0"
+    audio = parts[1] if len(parts) > 1 else ""
+    data = _run_bridge(["stream", source, item["title"], item["url"], number_str, season, audio, quality, mode])
+    url = data.get("url")
+    if not url:
+        raise ProviderError("GoAnime bridge returned no stream URL")
+    meta = data.get("metadata") or {}
+    return {"url": url, "referer": meta.get("referer"), "origin": meta.get("origin"),
+            "cookie": meta.get("cookie"), "user_agent": meta.get("user_agent")}
+
+
+def search_stremio(query):
+    addon = os.environ.get("NOMM_STREMIO_ADDON")
+    if not addon:
+        raise ProviderError("Set NOMM_STREMIO_ADDON to an HTTP Stremio add-on manifest URL")
+    sess = session()
+    items = []
+    for kind in ("movie", "series"):
+        r = sess.get(f"https://v3-cinemeta.strem.io/catalog/{kind}/top/search={urllib.parse.quote(query)}.json", timeout=15)
+        r.raise_for_status()
+        for meta in (r.json().get("metas") or []):
+            ident = meta.get("imdb_id") or meta.get("id")
+            title = meta.get("name")
+            if not ident or not title:
+                continue
+            items.append({"title": title, "subtitle": f"{kind} · Stremio",
+                          "url": f"{addon}|{kind}|{ident}", "number": None, "provider": "Stremio",
+                          "referer": None, "origin": None, "cookie": None, "user_agent": None})
+    return items
+
+
+def resolve_stremio(item):
+    addon, kind, ident = item["url"].split("|", 2)
+    base = addon.rstrip("/")
+    r = session().get(f"{base}/stream/{kind}/{ident}.json", timeout=20)
+    r.raise_for_status()
+    streams = r.json().get("streams") or []
+    stream = next((s for s in streams if s.get("url")), None)
+    if not stream:
+        raise ProviderError("Stremio add-on returned no direct stream URL")
+    headers = ((stream.get("behaviorHints") or {}).get("proxyHeaders") or {}).get("request") or {}
+    lower = {str(k).lower(): v for k, v in headers.items()}
+    return {"url": stream["url"], "referer": lower.get("referer"), "origin": lower.get("origin"),
+            "cookie": lower.get("cookie"), "user_agent": lower.get("user-agent")}
+
+
+def search_m3u(query):
+    source = os.environ.get("NOMM_M3U_URL")
+    if not source:
+        raise ProviderError("Set NOMM_M3U_URL to an M3U playlist to enable Live TV")
+    if source.startswith(("http://", "https://")):
+        r = session().get(source, timeout=20)
+        r.raise_for_status()
+        text = r.text
+    else:
+        text = Path(source).read_text(errors="replace")
+    title = ""
+    channels = []
+    q = query.lower()
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXTINF:"):
+            title = line.rsplit(",", 1)[-1].strip() if "," in line else ""
+        elif line and not line.startswith("#"):
+            if q in title.lower():
+                channels.append({"title": title, "subtitle": "Live TV · M3U", "url": line,
+                                 "number": None, "provider": "M3u", "referer": None,
+                                 "origin": None, "cookie": None, "user_agent": None})
+            title = ""
+    return channels
+
+
+def search_archive(query):
+    sess = session()
+    r = sess.get("https://archive.org/advancedsearch.php", params=[
+        ("q", f"({query}) AND mediatype:movies"), ("fl[]", "identifier"), ("fl[]", "title"),
+        ("rows", "12"), ("output", "json")], timeout=20)
+    r.raise_for_status()
+    docs = ((r.json().get("response") or {}).get("docs") or [])
+    items = []
+
+    def fetch_meta(doc):
+        ident = doc.get("identifier")
+        if not ident:
+            return doc, None
+        try:
+            mr = sess.get(f"https://archive.org/metadata/{urllib.parse.quote(ident)}", timeout=10)
+            if mr.ok:
+                return doc, mr.json()
+        except Exception:
+            pass
+        return doc, None
+
+    metas = []
+    if docs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(docs))) as pool:
+            metas = list(pool.map(fetch_meta, docs[:10]))
+    for doc, metadata in metas:
+        if not metadata:
+            continue
+        meta = metadata.get("metadata") or {}
+        lic = str(meta.get("licenseurl") or meta.get("rights") or "").lower()
+        if "creativecommons.org" not in lic and "publicdomain" not in lic:
+            continue
+        files = metadata.get("files") or []
+        chosen = None
+        for f in files:
+            name = str(f.get("name", "")).lower()
+            fmt = str(f.get("format", "")).lower()
+            if name.endswith((".mp4", ".ogv", ".webm")) or "mpeg4" in fmt or "ogg video" in fmt:
+                if "_thumb" not in name:
+                    chosen = f.get("name")
+                    break
+        if not chosen:
+            continue
+        title = doc.get("title") or ident
+        size_text = ""
+        for f in files:
+            if f.get("name") == chosen:
+                size_text = human_size_bytes(f.get("size"))
+                break
+        items.append({"title": title,
+                      "subtitle": "Movies / Series · Internet Archive (open license)" + (f" · {size_text}" if size_text else ""),
+                      "url": f"https://archive.org/download/{urllib.parse.quote(ident)}/{urllib.parse.quote(chosen)}",
+                      "number": None, "provider": "InternetArchive", "size": size_text,
+                      "referer": None, "origin": None, "cookie": None, "user_agent": None})
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Provider aggregation
+# ---------------------------------------------------------------------------
+def search_all(mode, query):
+    providers = [("Miruro", lambda: search_miruro(query)), ("GoAnime", lambda: search_goanime(query, mode))] \
+        if mode == "Anime" else [
+            ("4KHDHub", lambda: search_4khdhub(query)),
+            ("GoAnime", lambda: search_goanime(query, mode)),
+            ("Stremio", lambda: search_stremio(query)),
+            ("M3U", lambda: search_m3u(query)),
+            ("Internet Archive", lambda: search_archive(query)),
+        ]
+    out = queue.Queue()
+    for name, fn in providers:
+        def run(name=name, fn=fn):
+            try:
+                out.put((name, True, fn()))
+            except Exception as e:
+                out.put((name, False, str(e)))
+        threading.Thread(target=run, daemon=True).start()
+    results = []
+    errors = []
+    pending = len(providers)
+    deadline = time.time() + 12
+    first_result_at = None
+    while pending > 0:
+        now = time.time()
+        effective_deadline = deadline
+        if first_result_at is not None:
+            effective_deadline = min(effective_deadline, first_result_at + 2.5)
+        remaining = effective_deadline - now
+        if remaining <= 0:
+            break
+        try:
+            name, ok, payload = out.get(timeout=min(remaining, 0.5))
+        except queue.Empty:
+            continue
+        pending -= 1
+        if ok and payload:
+            if first_result_at is None:
+                first_result_at = time.time()
+            results.extend(payload)
+        elif ok:
+            pass
+        else:
+            errors.append(f"{name}: {payload}")
+    if not results and errors:
+        raise ProviderError(errors[0])
+    results.sort(key=lambda item: item["title"].lower())
+    seen = set()
+    unique = []
+    for item in results:
+        key = (item["url"], item["provider"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
+def episodes_for(item):
+    provider = item["provider"]
+    if provider == "FourKHdHub":
+        return episodes_4khdhub(item)
+    if provider == "Miruro":
+        return episodes_miruro(item)
+    if provider == "GoAnime":
+        return episodes_goanime(item)
+    return [copy.deepcopy(item)]
+
+
+def resolve_for(show, episode, quality, mode):
+    provider = show["provider"]
+    if provider == "FourKHdHub":
+        return resolve_4khdhub(show, episode, quality)
+    if provider == "Miruro":
+        return resolve_miruro(show, episode, mode)
+    if provider == "GoAnime":
+        return resolve_goanime(show, episode, quality, mode)
+    if provider == "Stremio":
+        return resolve_stremio(show)
+    if provider == "M3u":
+        return {"url": show["url"], "referer": show.get("referer"), "origin": show.get("origin"),
+                "cookie": show.get("cookie"), "user_agent": show.get("user_agent")}
+    if provider == "InternetArchive":
+        return {"url": show["url"], "referer": None, "origin": None, "cookie": None, "user_agent": None}
+    raise ProviderError(f"Unknown provider {provider}")
+
+
+# ---------------------------------------------------------------------------
+# State, downloads, playback
+# ---------------------------------------------------------------------------
+DEFAULT_STATE = {
+    "favorites": [], "history": [], "last_watch": None, "recent_queries": [],
+    "light_theme": False, "quality": 0, "dubbed": False, "player": "vlc",
+    "download_dir": str(DOWNLOAD_DIR), "download_quality": 0,
+    "parallel_downloads": 3, "audio_languages": "en,pt-BR,pt",
+    "subtitles": True, "remember_position": True, "startup_mode": "Anime",
+}
+QUALITIES = ["best", "1080p", "720p", "480p", "360p"]
+DOWNLOAD_QUALITIES = ["same", "best", "1080p", "720p", "480p", "360p"]
+
+
+def load_state():
+    state = copy.deepcopy(DEFAULT_STATE)
+    try:
+        raw = json.loads(STATE_PATH.read_text())
+        if isinstance(raw, dict):
+            state.update(raw)
+    except Exception:
+        pass
+    if state.get("player") not in ("vlc", "mpv"):
+        state["player"] = "vlc"
+    try:
+        state["quality"] = int(state.get("quality", 0)) % len(QUALITIES)
+    except Exception:
+        state["quality"] = 0
+    try:
+        state["download_quality"] = int(state.get("download_quality", 0)) % len(DOWNLOAD_QUALITIES)
+    except Exception:
+        state["download_quality"] = 0
+    try:
+        state["parallel_downloads"] = max(1, min(4, int(state.get("parallel_downloads", 3))))
+    except Exception:
+        state["parallel_downloads"] = 3
+    if not state.get("download_dir"):
+        state["download_dir"] = str(DOWNLOAD_DIR)
+    if not state.get("audio_languages"):
+        state["audio_languages"] = "en,pt-BR,pt"
+    if state.get("startup_mode") not in ("Anime", "Movies / Series"):
+        state["startup_mode"] = "Anime"
+    state["subtitles"] = bool(state.get("subtitles", True))
+    state["remember_position"] = bool(state.get("remember_position", True))
+    return state
+
+
+def save_state(state):
+    try:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2))
+        tmp.replace(STATE_PATH)
+    except Exception:
+        pass
+
+
+def sanitize(value):
+    return re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", value or "")
+
+
+def human_bytes(value):
+    try:
+        size = float(value)
+    except Exception:
+        return "0 B"
+    if size <= 0:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return ""
+
+
+def safe_file_stem(value):
+    stem = "".join(
+        "_" if (ord(ch) < 32 or ch in '/\\:*?"<>|') else ch
+        for ch in str(value or "")
+    )[:120]
+    stem = stem.strip(" ._")
+    if not stem:
+        return "nomm"
+    upper = stem.upper()
+    prefix = upper.split(".")[0]
+    reserved = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+    if prefix in reserved:
+        stem = stem[:len(prefix)] + "_" + stem[len(prefix):]
+    return stem
+
+
+def resolve_download_target(root, show, episode, stream_url, provider):
+    title = safe_file_stem(show.get("title") or "Unknown")
+    subtitle = str(show.get("subtitle") or "")
+    season = 0
+    ep_num = 0
+    parts = str(episode.get("url", "")).split("|")
+    if provider == "FourKHdHub":
+        if len(parts) > 1 and parts[1].isdigit():
+            season = int(parts[1])
+        if len(parts) > 2 and parts[2].isdigit():
+            ep_num = int(parts[2])
+    elif provider == "GoAnime":
+        if parts and parts[0].isdigit():
+            season = int(parts[0])
+    if ep_num == 0 and episode.get("number") is not None:
+        try:
+            ep_num = int(float(episode["number"]))
+        except Exception:
+            ep_num = 0
+    is_anime = provider == "Miruro" or subtitle.startswith("Anime")
+    if is_anime:
+        category = "Anime"
+    elif subtitle.lower().startswith("series") or ep_num > 0:
+        category = "Series"
+    else:
+        category = "Movies"
+    release_tag = ""
+    if episode.get("release"):
+        tag_parts = []
+        q = episode.get("quality")
+        if q:
+            tag_parts.append(_quality_label(q))
+        if episode.get("size"):
+            tag_parts.append(str(episode["size"]))
+        if tag_parts:
+            release_tag = " - " + " ".join(tag_parts)
+    is_episodic = ep_num > 0 or (category == "Series" and season > 0)
+    if category == "Anime":
+        if is_episodic:
+            if season <= 0:
+                season = 1
+            target_dir = Path(root) / "Anime" / title / f"Season {season}"
+            base_name = f"{title} - S{season:02}E{ep_num:02}{release_tag}"
+        else:
+            target_dir = Path(root) / "Anime" / title
+            base_name = title + release_tag
+    elif category == "Series":
+        if season <= 0:
+            season = 1
+        target_dir = Path(root) / "Series" / title / f"Season {season}"
+        base_name = (f"{title} - S{season:02}E{max(ep_num, 1):02d}{release_tag}"
+                     if ep_num > 0 else title + release_tag)
+    else:
+        target_dir = Path(root) / "Movies" / title
+        base_name = title + release_tag
+    extension = media_extension(stream_url, provider)
+    return target_dir, base_name, target_dir / f"{base_name}.{extension}"
+
+
+def prepare_target_dir(root, target_dir):
+    root_path = Path(root)
+    root_path.mkdir(parents=True, exist_ok=True)
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if not target_dir.resolve().is_relative_to(root_path.resolve()):
+            raise ProviderError("destination path is outside the download directory")
+    except AttributeError:
+        pass
+
+
+def cleanup_download_artifacts(root):
+    removed = 0
+    try:
+        root = Path(root)
+        if not root.exists():
+            return 0
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True):
+            if ".tmp" in dirnames:
+                shutil.rmtree(Path(dirpath) / ".tmp", ignore_errors=True)
+                try:
+                    dirnames.remove(".tmp")
+                except ValueError:
+                    pass
+                removed += 1
+            for filename in filenames:
+                if filename.endswith((".part", ".ytdl")) or ".part-Frag" in filename:
+                    try:
+                        (Path(dirpath) / filename).unlink()
+                        removed += 1
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return removed
+
+
+def existing_download(target_dir, base_name):
+    if not target_dir.exists():
+        return None
+    for ext in ("mp4", "mkv", "webm", "ts", "m4v", "avi"):
+        candidate = target_dir / f"{base_name}.{ext}"
+        if candidate.exists() and candidate.stat().st_size > 0:
+            return candidate
+    return None
+
+
+def media_extension(url, provider):
+    path = (url or "").split("?")[0].lower()
+    if path.endswith((".mp4", ".m4v")):
+        return "mp4"
+    if path.endswith(".webm"):
+        return "webm"
+    if path.endswith(".mkv"):
+        return "mkv"
+    if provider == "FourKHdHub":
+        return "mkv"
+    return "mp4"
+
+
+def _request_headers(stream, default_ua=UA_BROWSER):
+    headers = {"User-Agent": stream.get("user_agent") or default_ua}
+    if stream.get("referer"):
+        headers["Referer"] = stream["referer"]
+    if stream.get("origin"):
+        headers["Origin"] = stream["origin"]
+    if stream.get("cookie"):
+        headers["Cookie"] = stream["cookie"]
+    return headers
+
+
+class DownloadJob:
+    def __init__(self, label=""):
+        self.label = label
+        self.event = threading.Event()
+        self.procs = []
+        self.lock = threading.Lock()
+        self.batch_total = 0
+        self.batch_done = 0
+        self.sub = {}
+
+    def cancelled(self):
+        return self.event.is_set()
+
+    def add_proc(self, proc):
+        with self.lock:
+            self.procs.append(proc)
+
+    def remove_proc(self, proc):
+        with self.lock:
+            if proc in self.procs:
+                self.procs.remove(proc)
+
+    def cancel(self):
+        self.event.set()
+        with self.lock:
+            procs = list(self.procs)
+        for proc in procs:
+            terminate_process(proc, force=False)
+
+    def set_batch_total(self, total):
+        with self.lock:
+            self.batch_total = total
+
+    def set_progress(self, key, fraction, text=""):
+        with self.lock:
+            if fraction is not None:
+                fraction = max(0.0, min(1.0, float(fraction)))
+            self.sub[key] = (fraction, text)
+
+    def clear_progress(self, key):
+        with self.lock:
+            self.sub.pop(key, None)
+
+    def advance_batch(self):
+        with self.lock:
+            self.batch_done += 1
+            return self.batch_done
+
+    def snapshot(self):
+        with self.lock:
+            if self.batch_total > 0:
+                active = 0.0
+                for fraction, _text in self.sub.values():
+                    if fraction is not None:
+                        active += fraction
+                fraction = min(1.0, (self.batch_done + active) / self.batch_total)
+                text = f"{self.batch_done}/{self.batch_total} episodes"
+                if len(self.sub) == 1:
+                    detail = next(iter(self.sub.values()))[1]
+                    if detail:
+                        text += " · " + detail
+                return fraction, text
+            if self.sub:
+                frac, text = list(self.sub.values())[-1]
+                return frac, text
+            return None, "starting…"
+
+
+def spawn_job(app, label, fn):
+    job = DownloadJob(label)
+    with app.jobs_lock:
+        app.jobs.append(job)
+
+    def run():
+        try:
+            message = fn(job)
+        except Exception as e:
+            message = str(e)
+        finally:
+            with app.jobs_lock:
+                if job in app.jobs:
+                    app.jobs.remove(job)
+        app.q.put(("notice", message))
+
+    app.status = label + " (press x to cancel)"
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+def cancel_active_downloads(app):
+    with app.jobs_lock:
+        jobs = list(app.jobs)
+    if not jobs:
+        app.status = "No active downloads"
+        return False
+    for job in jobs:
+        job.cancel()
+    app.status = f"Cancelling {len(jobs)} download job(s)…"
+    return True
+
+
+def run_cancellable(cmd, job, on_line=None):
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1, **popen_kwargs())
+    except Exception as e:
+        return None, "", str(e), False
+    if job:
+        job.add_proc(proc)
+    lines = []
+
+    def reader():
+        try:
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                lines.append(line)
+                if len(lines) > 80:
+                    del lines[:20]
+                if on_line:
+                    try:
+                        on_line(line)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
+    try:
+        while True:
+            code = proc.poll()
+            if code is not None:
+                reader_thread.join(timeout=1)
+                text = "\n".join(lines)
+                return code, text, text, bool(job and job.cancelled())
+            if job and job.cancelled():
+                terminate_process(proc, force=False)
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    terminate_process(proc, force=True)
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                reader_thread.join(timeout=1)
+                text = "\n".join(lines)
+                return proc.returncode, text, text, True
+            time.sleep(0.1)
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        if job:
+            job.remove_proc(proc)
+
+
+def download_ranged(stream, output, job=None, workers=3, progress_key="main"):
+    if job and job.cancelled():
+        raise ProviderError("Download cancelled")
+    url = stream["url"]
+    headers = _request_headers(stream)
+    sess = requests.Session()
+    if job:
+        job.set_progress(progress_key, 0.0, "connecting…")
+    probe = sess.get(url, headers={**headers, "Range": "bytes=0-0"}, timeout=20, stream=True)
+    part = output.with_name("." + output.name + ".part")
+    try:
+        if probe.status_code >= 400:
+            raise ProviderError(f"ranged download probe returned HTTP {probe.status_code}")
+        if probe.status_code == 200:
+            written = 0
+            with open(part, "wb") as fh:
+                for chunk in probe.iter_content(1024 * 256):
+                    if job and job.cancelled():
+                        raise ProviderError("Download cancelled")
+                    if chunk:
+                        fh.write(chunk)
+                        written += len(chunk)
+                        if job:
+                            job.set_progress(progress_key, None, f"{human_bytes(written)} downloaded")
+            probe.close()
+            if job:
+                job.set_progress(progress_key, 1.0, f"{human_bytes(written)} downloaded")
+            part.replace(output)
+            return
+        cr = probe.headers.get("Content-Range", "")
+        try:
+            total = int(cr.split("/")[-1])
+        except Exception:
+            raise ProviderError("missing Content-Range total")
+        probe.close()
+        if total <= 0:
+            raise ProviderError("empty remote file")
+        workers = max(1, min(4, int(workers or 1)))
+        chunk_size = 8 * 1024 * 1024
+        out_fh = open(part, "wb", buffering=0)
+        out_fh.truncate(total)
+        write_lock = threading.Lock()
+        work = queue.Queue()
+        start = 0
+        while start < total:
+            end = min(start + chunk_size - 1, total - 1)
+            work.put((start, end))
+            start = end + 1
+        errors = []
+        error_lock = threading.Lock()
+        local_cancel = threading.Event()
+        progress_lock = threading.Lock()
+        progress_done = [0]
+        progress_last = [0.0]
+        if job:
+            job.set_progress(progress_key, 0.0, f"0 B / {human_bytes(total)}")
+
+        def bump_progress(count):
+            if not job:
+                return
+            with progress_lock:
+                progress_done[0] += count
+                done = progress_done[0]
+                now = time.time()
+                if now - progress_last[0] < 0.12:
+                    return
+                progress_last[0] = now
+            job.set_progress(progress_key, done / total,
+                             f"{human_bytes(done)} / {human_bytes(total)}")
+
+        def fetch_chunk(thread_sess, start, end):
+            last_error = "chunk failed"
+            for _attempt in range(4):
+                if (job and job.cancelled()) or local_cancel.is_set():
+                    raise ProviderError("Download cancelled")
+                try:
+                    r = thread_sess.get(url, headers={**headers, "Range": f"bytes={start}-{end}"},
+                                        timeout=90, stream=True)
+                    if r.status_code >= 400:
+                        last_error = f"HTTP {r.status_code}"
+                        r.close()
+                        continue
+                    offset = start
+                    written = 0
+                    for piece in r.iter_content(1024 * 256):
+                        if not piece:
+                            continue
+                        if (job and job.cancelled()) or local_cancel.is_set():
+                            r.close()
+                            raise ProviderError("Download cancelled")
+                        with write_lock:
+                            out_fh.seek(offset)
+                            out_fh.write(piece)
+                        offset += len(piece)
+                        written += len(piece)
+                        bump_progress(len(piece))
+                    r.close()
+                    if written == end - start + 1:
+                        return
+                    last_error = f"short chunk ({written}/{end - start + 1})"
+                except ProviderError:
+                    raise
+                except Exception as e:
+                    last_error = str(e)
+            raise ProviderError(f"ranged download failed at {start}-{end}: {last_error}")
+
+        def worker():
+            thread_sess = session(stream.get("user_agent") or UA_BROWSER)
+            while True:
+                if (job and job.cancelled()) or local_cancel.is_set():
+                    return
+                try:
+                    start, end = work.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    fetch_chunk(thread_sess, start, end)
+                except ProviderError as e:
+                    with error_lock:
+                        if not errors:
+                            errors.append(str(e))
+                    local_cancel.set()
+                    return
+                except Exception as e:
+                    with error_lock:
+                        if not errors:
+                            errors.append(str(e))
+                    local_cancel.set()
+                    return
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        out_fh.close()
+        if job and job.cancelled():
+            raise ProviderError("Download cancelled")
+        if errors:
+            raise ProviderError(errors[0])
+        if job:
+            job.set_progress(progress_key, 1.0, f"{human_bytes(total)} / {human_bytes(total)}")
+        part.replace(output)
+    except ProviderError:
+        try:
+            probe.close()
+        except Exception:
+            pass
+        if part.exists():
+            try:
+                part.unlink()
+            except Exception:
+                pass
+        raise
+    except Exception as e:
+        try:
+            probe.close()
+        except Exception:
+            pass
+        if part.exists():
+            try:
+                part.unlink()
+            except Exception:
+                pass
+        raise ProviderError(str(e))
+    finally:
+        try:
+            probe.close()
+        except Exception:
+            pass
+
+
+def _last_line(text):
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    line = lines[-1]
+    return line[:180] + ("…" if len(line) > 180 else "")
+
+
+def _parse_hls_master(text, base_url, quality):
+    lines = text.splitlines()
+    audio_candidates = []
+    for line in lines:
+        if line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line:
+            m = re.search(r'URI="([^"]+)"', line)
+            if m:
+                audio_candidates.append((0 if "DEFAULT=YES" in line else 1,
+                                         urllib.parse.urljoin(base_url, m.group(1))))
+    audio_candidates.sort(key=lambda item: item[0])
+    audio_url = audio_candidates[0][1] if audio_candidates else None
+    variants = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("#EXT-X-STREAM-INF:"):
+            height = 0
+            bandwidth = 0
+            mh = re.search(r"RESOLUTION=\d+x(\d+)", line)
+            if mh:
+                height = int(mh.group(1))
+            mb = re.search(r"BANDWIDTH=(\d+)", line)
+            if mb:
+                bandwidth = int(mb.group(1))
+            j = i + 1
+            while j < len(lines) and (not lines[j].strip() or lines[j].startswith("#")):
+                j += 1
+            if j < len(lines):
+                variants.append((height, bandwidth,
+                                 urllib.parse.urljoin(base_url, lines[j].strip())))
+            i = j
+        i += 1
+    if not variants:
+        return [base_url], None
+    desired = {"1080p": 1080, "720p": 720, "480p": 480, "360p": 360}.get(quality, 0)
+    if desired:
+        under = [v for v in variants if v[0] and v[0] <= desired]
+        if under:
+            chosen = max(under, key=lambda v: (v[0], v[1]))
+        else:
+            chosen = min(variants, key=lambda v: (v[0] or 99999, -v[1]))
+    else:
+        chosen = max(variants, key=lambda v: (v[0] or 0, v[1]))
+    urls = [chosen[2]]
+    if audio_url and audio_url not in urls:
+        urls.append(audio_url)
+    return urls, None
+
+
+def _parse_hls_media(text, base_url):
+    if "#EXT-X-KEY" in text and "AES" in text:
+        raise ProviderError("encrypted HLS unsupported")
+    if "#EXT-X-MAP" in text or "#EXT-X-BYTERANGE" in text:
+        raise ProviderError("fMP4/byterange HLS unsupported")
+    segments = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        segments.append(urllib.parse.urljoin(base_url, s))
+    if not segments:
+        raise ProviderError("empty HLS playlist")
+    return segments
+
+
+def download_hls_custom(stream, output, job=None, workers=3, progress_key="main", quality="best"):
+    url = stream["url"]
+    headers = _request_headers(stream)
+    sess = requests.Session()
+    sess.headers.update(headers)
+    r = sess.get(url, headers=headers, timeout=20)
+    if not r.ok:
+        raise ProviderError(f"HLS playlist HTTP {r.status_code}")
+    base = r.url
+    playlist_urls, media_text = _parse_hls_master(r.text, base, quality)
+    playlists = []
+    if media_text is not None:
+        playlists.append(_parse_hls_media(media_text, base))
+    else:
+        for pu in playlist_urls:
+            rr = sess.get(pu, headers=headers, timeout=20)
+            if not rr.ok:
+                raise ProviderError(f"HLS media playlist HTTP {rr.status_code}")
+            playlists.append(_parse_hls_media(rr.text, rr.url))
+    total_segments = sum(len(segs) for segs in playlists)
+    if total_segments <= 0:
+        raise ProviderError("no HLS segments")
+    tempdir = output.parent / ".tmp" / f"hls-{output.stem}-{int(time.time() * 1000)}"
+    tempdir.mkdir(parents=True, exist_ok=True)
+    if job:
+        job.set_progress(progress_key, 0.0, f"0/{total_segments} segments")
+    work = queue.Queue()
+    for pi, segs in enumerate(playlists):
+        for idx, seg_url in enumerate(segs):
+            work.put((pi, idx, seg_url))
+    lock = threading.Lock()
+    done_count = [0]
+    done_bytes = [0]
+    local_cancel = threading.Event()
+    errors = []
+    total_workers = max(4, min(16, int(workers or 1) * 4))
+
+    def fetch_segment(tsess, pi, idx, seg_url):
+        dest = tempdir / f"s{pi}_{idx:05d}.ts"
+        last_error = "segment failed"
+        for _attempt in range(4):
+            if (job and job.cancelled()) or local_cancel.is_set():
+                raise ProviderError("Download cancelled")
+            try:
+                rr = tsess.get(seg_url, headers=headers, timeout=30, stream=True)
+                if rr.status_code >= 400:
+                    last_error = f"HTTP {rr.status_code}"
+                    rr.close()
+                    continue
+                size = 0
+                with open(dest, "wb") as fh:
+                    for piece in rr.iter_content(1024 * 128):
+                        if not piece:
+                            continue
+                        if (job and job.cancelled()) or local_cancel.is_set():
+                            rr.close()
+                            raise ProviderError("Download cancelled")
+                        fh.write(piece)
+                        size += len(piece)
+                rr.close()
+                if size <= 0:
+                    last_error = "empty segment"
+                    continue
+                with lock:
+                    done_count[0] += 1
+                    done_bytes[0] += size
+                    dc = done_count[0]
+                    db = done_bytes[0]
+                if job:
+                    job.set_progress(progress_key, dc / total_segments,
+                                     f"{dc}/{total_segments} segments · {human_bytes(db)}")
+                return
+            except ProviderError:
+                raise
+            except Exception as e:
+                last_error = str(e)
+        raise ProviderError(f"HLS segment failed: {last_error}")
+
+    def worker():
+        tsess = session(headers.get("User-Agent", UA_BROWSER))
+        tsess.headers.update(headers)
+        while True:
+            if (job and job.cancelled()) or local_cancel.is_set():
+                return
+            try:
+                pi, idx, seg_url = work.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                fetch_segment(tsess, pi, idx, seg_url)
+            except Exception as e:
+                with lock:
+                    if not errors:
+                        errors.append(str(e))
+                local_cancel.set()
+                return
+
+    try:
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(total_workers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if job and job.cancelled():
+            raise ProviderError("Download cancelled")
+        if errors:
+            raise ProviderError(errors[0])
+        streams = []
+        for pi, segs in enumerate(playlists):
+            concat = tempdir / f"stream{pi}.ts"
+            with open(concat, "wb") as out:
+                for idx in range(len(segs)):
+                    seg = tempdir / f"s{pi}_{idx:05d}.ts"
+                    with open(seg, "rb") as fh:
+                        shutil.copyfileobj(fh, out, 1024 * 1024)
+                    try:
+                        seg.unlink()
+                    except Exception:
+                        pass
+            streams.append(concat)
+        if job:
+            job.set_progress(progress_key, 0.97, "muxing with ffmpeg…")
+        ffmpeg_exe = find_executable("ffmpeg")
+        if not ffmpeg_exe:
+            raise ProviderError("ffmpeg is not installed")
+        temp_out = output.with_name(output.stem + ".part" + output.suffix)
+        cmd = [ffmpeg_exe, "-y", "-loglevel", "error"]
+        for stream_file in streams:
+            cmd += ["-i", str(stream_file)]
+        cmd += ["-c", "copy"]
+        if output.suffix.lower() in (".mp4", ".m4v"):
+            cmd += ["-movflags", "+faststart"]
+        cmd.append(str(temp_out))
+        code, _out, err, cancelled = run_cancellable(cmd, job)
+        if cancelled:
+            raise ProviderError("Download cancelled")
+        if code != 0:
+            raise ProviderError(f"ffmpeg mux failed: {_last_line(err)}")
+        temp_out.replace(output)
+        if job:
+            job.set_progress(progress_key, 1.0, f"{human_bytes(done_bytes[0])} downloaded")
+    finally:
+        shutil.rmtree(tempdir, ignore_errors=True)
+        try:
+            tempdir.parent.rmdir()
+        except OSError:
+            pass
+
+
+def download_media(stream, output, provider=None, anime=False, job=None, workers=1, progress_key="main", quality="best"):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temp_parent = output.parent / ".tmp"
+    temp_parent.mkdir(parents=True, exist_ok=True)
+    temp = temp_parent / f"{output.stem}-{os.getpid()}-{threading.get_ident()}-{int(time.time() * 1000)}"
+    temp.mkdir(parents=True, exist_ok=True)
+    url = stream["url"]
+    success = False
+    try:
+        if job and job.cancelled():
+            raise ProviderError("Download cancelled")
+        if provider == "FourKHdHub":
+            download_ranged(stream, output, job=job, workers=workers, progress_key=progress_key)
+            success = True
+            return
+        if ".m3u8" in url.lower():
+            try:
+                download_hls_custom(stream, output, job=job, workers=workers,
+                                    progress_key=progress_key, quality=quality)
+                success = True
+                return
+            except ProviderError as e:
+                if "cancelled" in str(e).lower():
+                    raise
+                if job:
+                    job.set_progress(progress_key, 0.0, "HLS fallback to yt-dlp/ffmpeg…")
+        agent = stream.get("user_agent") or UA_BROWSER
+        yt_exe = find_executable("yt-dlp")
+        if not yt_exe:
+            if not anime:
+                raise ProviderError("yt-dlp is not installed")
+            cmd = None
+        else:
+            cmd = [yt_exe, "--continue", "--newline"]
+        if cmd is not None and anime:
+            cmd += ["--no-skip-unavailable-fragments", "--retries", "5",
+                    "--fragment-retries", "20", "-N", "16"]
+        if cmd is not None:
+            cmd += ["--user-agent", agent]
+            if stream.get("referer"):
+                cmd += ["--referer", stream["referer"]]
+            if stream.get("origin"):
+                cmd += ["--add-header", f"Origin: {stream['origin']}"]
+            if stream.get("cookie"):
+                cmd += ["--add-header", f"Cookie: {stream['cookie']}"]
+            cmd += ["-P", str(output.parent), "-P", f"temp:{temp}", "-o", str(output), url]
+        if job:
+            job.set_progress(progress_key, 0.0, "starting yt-dlp…")
+        progress_re = re.compile(r"\[download\]\s+([0-9.]+)%\s+of\s+~?\s*([0-9.]+)\s*([KMGTP]?i?B)")
+        speed_re = re.compile(r"at\s+([0-9.]+)\s*([KMGTP]?i?B)/s")
+        unit_mult = {"B": 1, "KB": 1000, "MB": 1000 ** 2, "GB": 1000 ** 3, "TB": 1000 ** 4,
+                     "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3, "TiB": 1024 ** 4}
+
+        def on_line(line):
+            if not job:
+                return
+            m = progress_re.search(line)
+            if not m:
+                return
+            pct = float(m.group(1))
+            total = float(m.group(2)) * unit_mult.get(m.group(3), 1)
+            done = total * pct / 100.0
+            detail = f"{pct:.1f}% · {human_bytes(done)} / {human_bytes(total)}"
+            sm = speed_re.search(line)
+            if sm:
+                detail += f" · {sm.group(1)} {sm.group(2)}/s"
+            job.set_progress(progress_key, pct / 100.0, detail)
+
+        if cmd is None:
+            yt_error = "yt-dlp unavailable"
+        else:
+            code, _out, err, was_cancelled = run_cancellable(cmd, job, on_line=on_line)
+            if was_cancelled:
+                raise ProviderError("Download cancelled")
+            if code == 0:
+                success = True
+                if job:
+                    job.set_progress(progress_key, 1.0, "finishing…")
+                return
+            yt_error = f"yt-dlp ({code}): {_last_line(err)}" if code is not None else f"yt-dlp unavailable: {err}"
+        if not anime:
+            raise ProviderError(yt_error)
+        ffmpeg_exe = find_executable("ffmpeg")
+        if not ffmpeg_exe:
+            raise ProviderError(f"{yt_error}; ffmpeg is not installed")
+        ff = [ffmpeg_exe, "-y", "-loglevel", "error",
+              "-extension_picky", "0", "-allowed_extensions", "ALL",
+              "-user_agent", agent]
+        if stream.get("referer"):
+            ff += ["-referer", stream["referer"]]
+        header_block = ""
+        if stream.get("origin"):
+            header_block += f"Origin: {stream['origin']}\r\n"
+        if stream.get("cookie"):
+            header_block += f"Cookie: {stream['cookie']}\r\n"
+        if header_block:
+            ff += ["-headers", header_block]
+        ff += ["-i", url, "-c", "copy", str(output)]
+        stop_monitor = threading.Event()
+        if job:
+            job.set_progress(progress_key, None, "downloading (ffmpeg)…")
+
+            def monitor_file():
+                while not stop_monitor.is_set():
+                    try:
+                        size = output.stat().st_size if output.exists() else 0
+                    except Exception:
+                        size = 0
+                    if job.cancelled():
+                        return
+                    job.set_progress(progress_key, None, f"ffmpeg · {human_bytes(size)} downloaded")
+                    stop_monitor.wait(0.5)
+            threading.Thread(target=monitor_file, daemon=True).start()
+        code, _out, err, was_cancelled = run_cancellable(ff, job)
+        stop_monitor.set()
+        if was_cancelled:
+            raise ProviderError("Download cancelled")
+        if code == 0:
+            success = True
+            if job:
+                job.set_progress(progress_key, 1.0, f"{human_bytes(output.stat().st_size if output.exists() else 0)} downloaded")
+            return
+        detail = _last_line(err) if err else f"exit {code}"
+        raise ProviderError(f"{yt_error}; ffmpeg ({code}): {detail}")
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
+        try:
+            temp_parent.rmdir()
+        except OSError:
+            pass
+        if not success:
+            for leftover in (output.with_name(output.name + ".part"),
+                             output.with_name(output.name + ".ytdl"),
+                             output):
+                try:
+                    if leftover.exists() and leftover.is_file():
+                        leftover.unlink()
+                except Exception:
+                    pass
+
+
+def _android_open_command(url):
+    opener = find_executable("termux-open-url") or find_executable("termux-open")
+    if opener:
+        return [opener, url], "Android player"
+    am = find_executable("am")
+    if am:
+        return [am, "start", "-a", "android.intent.action.VIEW", "-d", url], "Android player"
+    return None, None
+
+
+def play_stream(stdscr, app, stream, provider):
+    needs_mpv = bool(stream.get("origin") or stream.get("cookie") or provider == "FourKHdHub")
+    use_mpv = app.player == "mpv" or needs_mpv
+    auto_mpv = app.player == "vlc" and needs_mpv
+    vlc_exe = find_executable("vlc")
+    mpv_exe = find_executable("mpv")
+    if use_mpv and not mpv_exe:
+        if vlc_exe and not needs_mpv:
+            use_mpv = False
+            auto_mpv = False
+        elif IS_ANDROID:
+            cmd, player_name = _android_open_command(stream["url"])
+            if not cmd:
+                app.status = "No player found (install mpv or termux-api)"
+                return
+            curses.def_prog_mode()
+            curses.endwin()
+            try:
+                subprocess.Popen(cmd)
+                code, play_error = 0, ""
+            except Exception as e:
+                code, play_error = None, str(e)
+            curses.reset_prog_mode()
+            stdscr.refresh()
+            try:
+                curses.curs_set(0)
+            except Exception:
+                pass
+            app.status = "Opened Android player (install mpv for headers/cookies)" if code == 0 else f"Could not launch {player_name}: {play_error}"
+            return
+        else:
+            app.status = "mpv is not installed (needed for this stream)"
+            return
+    if not use_mpv and not vlc_exe:
+        if mpv_exe:
+            use_mpv = True
+            auto_mpv = True if app.player == "vlc" else auto_mpv
+        elif IS_ANDROID:
+            cmd, player_name = _android_open_command(stream["url"])
+            if cmd:
+                curses.def_prog_mode()
+                curses.endwin()
+                try:
+                    subprocess.Popen(cmd)
+                    code, play_error = 0, ""
+                except Exception as e:
+                    code, play_error = None, str(e)
+                curses.reset_prog_mode()
+                stdscr.refresh()
+                try:
+                    curses.curs_set(0)
+                except Exception:
+                    pass
+                app.status = "Opened Android player" if code == 0 else f"Could not launch {player_name}: {play_error}"
+                return
+            app.status = "No player found (install vlc/mpv or termux-api)"
+            return
+        else:
+            app.status = "VLC is not installed and mpv was not found"
+            return
+    languages = app.audio_languages or "en,pt-BR,pt"
+    if use_mpv:
+        cmd = [mpv_exe]
+        if app.remember_position:
+            cmd.append("--save-position-on-quit")
+        cmd += [f"--alang={languages}", "--title=nomm"]
+        if app.subtitles:
+            cmd.append(f"--slang={languages}")
+        else:
+            cmd += ["--slang=no", "--sub-auto=no"]
+        if stream.get("referer"):
+            cmd.append(f"--referrer={stream['referer']}")
+        if stream.get("user_agent"):
+            cmd.append(f"--user-agent={stream['user_agent']}")
+        if stream.get("origin"):
+            cmd.append(f"--http-header-fields=Origin: {stream['origin']}")
+        if stream.get("cookie"):
+            cmd.append(f"--http-header-fields=Cookie: {stream['cookie']}")
+    else:
+        cmd = [vlc_exe]
+        if not app.subtitles:
+            cmd.append("--no-sub-autodetect-file")
+        if stream.get("referer"):
+            cmd.append(f"--http-referrer={stream['referer']}")
+        if stream.get("user_agent"):
+            cmd.append(f"--http-user-agent={stream['user_agent']}")
+    cmd.append(stream["url"])
+    player_name = "mpv" if use_mpv else "VLC"
+    curses.def_prog_mode()
+    curses.endwin()
+    try:
+        proc = subprocess.run(cmd)
+        code = proc.returncode
+    except Exception as e:
+        code = None
+        play_error = str(e)
+    else:
+        play_error = ""
+    curses.reset_prog_mode()
+    stdscr.refresh()
+    try:
+        curses.curs_set(0)
+    except Exception:
+        pass
+    note = " (used mpv for headers/range support)" if auto_mpv else ""
+    if code is None:
+        app.status = f"Could not launch {player_name}: {play_error}"
+    elif code == 0:
+        app.status = f"{player_name} closed{note} · TUI restored"
+    else:
+        app.status = f"{player_name} exited with {code}{note}"
+
+
+def play_syncplay(stream, app=None):
+    syncplay_exe = find_executable("syncplay")
+    if not syncplay_exe:
+        raise ProviderError("syncplay is not installed")
+    mpv_exe = find_executable("mpv") or "mpv"
+    cmd = [syncplay_exe, "--", mpv_exe]
+    if app:
+        if app.remember_position:
+            cmd.append("--save-position-on-quit")
+        cmd.append(f"--alang={app.audio_languages or 'en,pt-BR,pt'}")
+        if app.subtitles:
+            cmd.append(f"--slang={app.audio_languages or 'en,pt-BR,pt'}")
+        else:
+            cmd += ["--slang=no", "--sub-auto=no"]
+    if stream.get("referer"):
+        cmd.append(f"--referrer={stream['referer']}")
+    if stream.get("origin"):
+        cmd.append(f"--http-header-fields=Origin: {stream['origin']}")
+    if stream.get("cookie"):
+        cmd.append(f"--http-header-fields=Cookie: {stream['cookie']}")
+    if stream.get("user_agent"):
+        cmd.append(f"--user-agent={stream['user_agent']}")
+    cmd.append(stream["url"])
+    subprocess.Popen(cmd)
+
+
+# ---------------------------------------------------------------------------
+# TUI
+# ---------------------------------------------------------------------------
+class App:
+    def __init__(self):
+        saved = load_state()
+        self.query = ""
+        self.searching = False
+        self.selected = 0
+        self.mode = saved.get("startup_mode", "Anime")
+        self.results = []
+        self.status = "Press / to search · Tab to switch mode · o settings · q quit"
+        self.episode_mode = False
+        self.quality_mode = False
+        self.pending_episode = None
+        self.episode_list_cache = []
+        self.episode_index_cache = 0
+        self.selected_title = None
+        self.favorites = saved.get("favorites") or []
+        self.history = saved.get("history") or []
+        self.last_watch = saved.get("last_watch")
+        self.saved_view = False
+        self.light_theme = bool(saved.get("light_theme"))
+        self.quality = int(saved.get("quality", 0))
+        self.dubbed = bool(saved.get("dubbed"))
+        self.player = saved.get("player", "vlc")
+        self.settings_open = False
+        self.settings_index = 0
+        self.editing_setting = None
+        self.edit_buffer = ""
+        self.download_dir = saved.get("download_dir") or str(DOWNLOAD_DIR)
+        self.download_quality = int(saved.get("download_quality", 0))
+        self.parallel_downloads = int(saved.get("parallel_downloads", 3))
+        self.audio_languages = saved.get("audio_languages") or "en,pt-BR,pt"
+        self.subtitles = bool(saved.get("subtitles", True))
+        self.remember_position = bool(saved.get("remember_position", True))
+        self.startup_mode = saved.get("startup_mode", "Anime")
+        self.recent_queries = saved.get("recent_queries") or []
+        self._applied_theme = None
+        self.jobs = []
+        self.jobs_lock = threading.Lock()
+        self.q = queue.Queue()
+        cleanup_download_artifacts(self.download_path())
+
+    def save(self):
+        state = copy.deepcopy(DEFAULT_STATE)
+        state.update({
+            "favorites": self.favorites, "history": self.history,
+            "last_watch": self.last_watch, "recent_queries": self.recent_queries,
+            "light_theme": self.light_theme, "quality": self.quality,
+            "dubbed": self.dubbed, "player": self.player,
+            "download_dir": self.download_dir, "download_quality": self.download_quality,
+            "parallel_downloads": self.parallel_downloads,
+            "audio_languages": self.audio_languages,
+            "subtitles": self.subtitles, "remember_position": self.remember_position,
+            "startup_mode": self.startup_mode,
+        })
+        save_state(state)
+
+    def add_recent(self, query):
+        query = query.strip()
+        if not query:
+            return
+        self.recent_queries = [query] + [q for q in self.recent_queries if q != query]
+        self.recent_queries = self.recent_queries[:20]
+        self.save()
+
+    def next_mode(self):
+        self.mode = "Movies / Series" if self.mode == "Anime" else "Anime"
+        self.results = []
+        self.selected = 0
+        self.episode_mode = False
+        self.quality_mode = False
+        self.pending_episode = None
+        self.saved_view = False
+        self.selected_title = None
+        self.status = f"Mode: {self.mode.upper()}"
+
+    def quality_str(self):
+        return QUALITIES[self.quality % len(QUALITIES)]
+
+    def download_quality_str(self):
+        dq = DOWNLOAD_QUALITIES[self.download_quality % len(DOWNLOAD_QUALITIES)]
+        return self.quality_str() if dq == "same" else dq
+
+    def download_path(self):
+        return Path(self.download_dir).expanduser()
+
+    def audio_mode(self):
+        return "dub" if self.dubbed else "sub"
+
+    def spawn(self, kind, fn):
+        def run():
+            try:
+                self.q.put(("result", kind, fn()))
+            except Exception as e:
+                self.q.put(("error", str(e)))
+        threading.Thread(target=run, daemon=True).start()
+
+
+def safe_addstr(stdscr, y, x, text, attr=0, max_width=None):
+    try:
+        h, w = stdscr.getmaxyx()
+        if y < 0 or y >= h or x < 0 or x >= w:
+            return
+        text = str(text)
+        avail = w - x - 1
+        if max_width is not None:
+            avail = min(avail, max_width)
+        if avail <= 0:
+            return
+        text = text[:max(0, avail)]
+        stdscr.addstr(y, x, text, attr)
+    except curses.error:
+        pass
+
+
+def settings_rows(app):
+    return [
+        {"key": "player", "label": "Player", "value": "VLC" if app.player == "vlc" else "mpv", "kind": "cycle", "hint": "l cycles"},
+        {"key": "quality", "label": "Stream quality", "value": app.quality_str(), "kind": "cycle", "hint": "v cycles"},
+        {"key": "download_quality", "label": "Download quality", "value": DOWNLOAD_QUALITIES[app.download_quality % len(DOWNLOAD_QUALITIES)], "kind": "cycle", "hint": "quality for d / a"},
+        {"key": "dubbed", "label": "Audio", "value": "Dub" if app.dubbed else "Sub", "kind": "cycle", "hint": "b toggles"},
+        {"key": "subtitles", "label": "Subtitles", "value": "On" if app.subtitles else "Off", "kind": "cycle", "hint": "auto subtitles"},
+        {"key": "audio_languages", "label": "Languages", "value": app.audio_languages, "kind": "text", "hint": "audio/sub preference"},
+        {"key": "remember_position", "label": "Resume position", "value": "On" if app.remember_position else "Off", "kind": "cycle", "hint": "mpv watch-later"},
+        {"key": "download_dir", "label": "Downloads folder", "value": str(app.download_path()), "kind": "text", "hint": "where d / a save"},
+        {"key": "parallel_downloads", "label": "Parallel downloads", "value": str(app.parallel_downloads), "kind": "cycle", "hint": "1-4 connections"},
+        {"key": "startup_mode", "label": "Startup mode", "value": app.startup_mode, "kind": "cycle", "hint": "mode on launch"},
+        {"key": "light_theme", "label": "Theme", "value": "Light" if app.light_theme else "Dark", "kind": "cycle", "hint": "t toggles"},
+        {"key": "clear_history", "label": "Clear watch history", "value": f"{len(app.history)} entries", "kind": "action", "hint": "Enter clears"},
+        {"key": "clear_favorites", "label": "Clear favorites", "value": f"{len(app.favorites)} entries", "kind": "action", "hint": "Enter clears"},
+        {"key": "reset_settings", "label": "Reset settings", "value": "defaults", "kind": "action", "hint": "Enter resets"},
+    ]
+
+
+def cycle_setting(app, key, direction=1):
+    if key == "player":
+        app.player = "mpv" if app.player == "vlc" else "vlc"
+    elif key == "quality":
+        app.quality = (app.quality + direction) % len(QUALITIES)
+    elif key == "download_quality":
+        app.download_quality = (app.download_quality + direction) % len(DOWNLOAD_QUALITIES)
+    elif key == "dubbed":
+        app.dubbed = not app.dubbed
+    elif key == "subtitles":
+        app.subtitles = not app.subtitles
+    elif key == "remember_position":
+        app.remember_position = not app.remember_position
+    elif key == "parallel_downloads":
+        app.parallel_downloads = ((app.parallel_downloads - 1 + direction) % 4) + 1
+    elif key == "startup_mode":
+        modes = ["Anime", "Movies / Series"]
+        idx = modes.index(app.startup_mode) if app.startup_mode in modes else 0
+        app.startup_mode = modes[(idx + direction) % len(modes)]
+    elif key == "light_theme":
+        app.light_theme = not app.light_theme
+    app.save()
+
+
+def reset_settings(app):
+    app.player = "vlc"
+    app.quality = 0
+    app.download_quality = 0
+    app.dubbed = False
+    app.subtitles = True
+    app.audio_languages = "en,pt-BR,pt"
+    app.remember_position = True
+    app.download_dir = str(DOWNLOAD_DIR)
+    app.parallel_downloads = 3
+    app.startup_mode = "Anime"
+    app.light_theme = False
+    app.save()
+
+
+def wrap_text(text, width):
+    if width <= 1:
+        return []
+    return textwrap.wrap(str(text), width=width, break_long_words=True,
+                         break_on_hyphens=False) or [""]
+
+
+def draw_box(stdscr, y, x, hgt, wid, title="", accent=0, title_attr=0):
+    if hgt < 2 or wid < 4:
+        return
+    inner = max(0, wid - 2)
+    if hgt == 2:
+        safe_addstr(stdscr, y, x, "┌" + "─" * inner + "┐", accent, wid)
+    else:
+        safe_addstr(stdscr, y, x, "┌" + "─" * inner + "┐", accent, wid)
+        for row in range(1, hgt - 1):
+            safe_addstr(stdscr, y + row, x, "│", accent)
+            safe_addstr(stdscr, y + row, x + wid - 1, "│", accent)
+        safe_addstr(stdscr, y + hgt - 1, x, "└" + "─" * inner + "┘", accent, wid)
+    if title:
+        label = f" {title} "
+        if len(label) > wid - 4:
+            label = label[:max(0, wid - 5)] + "… "
+        safe_addstr(stdscr, y, x + 2, label, title_attr or accent, wid - 4)
+
+
+def draw(stdscr, app):
+    stdscr.erase()
+    h, w = stdscr.getmaxyx()
+    if h < 10 or w < 44:
+        safe_addstr(stdscr, 0, 0, "nomm: terminal too small (need at least 44x10)", 0)
+        stdscr.refresh()
+        return
+    total_w = w - 1
+    if app._applied_theme != app.light_theme:
+        try:
+            if app.light_theme:
+                curses.init_pair(1, curses.COLOR_BLUE, -1)
+                curses.init_pair(2, curses.COLOR_RED, -1)
+                curses.init_pair(3, curses.COLOR_MAGENTA, -1)
+                curses.init_pair(4, curses.COLOR_GREEN, -1)
+            else:
+                curses.init_pair(1, curses.COLOR_CYAN, -1)
+                curses.init_pair(2, curses.COLOR_YELLOW, -1)
+                curses.init_pair(3, curses.COLOR_BLUE, -1)
+                curses.init_pair(4, curses.COLOR_GREEN, -1)
+        except Exception:
+            pass
+        app._applied_theme = app.light_theme
+    c_cyan = curses.color_pair(1)
+    c_yellow = curses.color_pair(2)
+    c_blue = curses.color_pair(3)
+    c_green = curses.color_pair(4)
+
+    # ---- header ----------------------------------------------------------
+    draw_box(stdscr, 0, 0, 3, total_w, title="Personal Media", accent=c_blue,
+             title_attr=c_cyan | curses.A_BOLD)
+    if app.searching:
+        search_label = "/" + app.query + "▏"
+    elif app.query:
+        search_label = app.query
+    else:
+        search_label = "Press / to search"
+    safe_addstr(stdscr, 1, 2, " NOMM ", curses.A_REVERSE | c_cyan | curses.A_BOLD)
+    safe_addstr(stdscr, 1, 8, f" {app.mode.upper()} ", c_yellow | curses.A_BOLD)
+    search_x = 10 + len(app.mode) + 2
+    settings_summary = f"{'VLC' if app.player == 'vlc' else 'mpv'} · {app.quality_str()} · {'dub' if app.dubbed else 'sub'} · {'light' if app.light_theme else 'dark'}"
+    show_summary = len(settings_summary) + search_x + 30 < total_w
+    search_avail = total_w - search_x - (len(settings_summary) + 4 if show_summary else 1)
+    safe_addstr(stdscr, 1, search_x, search_label,
+                (c_cyan | curses.A_BOLD) if app.searching else 0, max(4, search_avail))
+    if show_summary:
+        safe_addstr(stdscr, 1, total_w - len(settings_summary) - 2, settings_summary, c_blue)
+
+    # ---- layout ----------------------------------------------------------
+    header_h = 3
+    with app.jobs_lock:
+        active_jobs = list(app.jobs)
+    footer_h = 4 if active_jobs else 3
+    main_y = header_h
+    main_h = h - header_h - footer_h
+    if main_h < 5:
+        main_h = 5
+
+    if app.settings_open:
+        draw_box(stdscr, main_y, 0, main_h, total_w, title="Settings", accent=c_blue,
+                 title_attr=c_cyan | curses.A_BOLD)
+        rows = settings_rows(app)
+        app.settings_index = max(0, min(app.settings_index, len(rows) - 1))
+        iy = main_y + 1
+        ix = 2
+        iw = total_w - 4
+        ih = main_h - 2
+        safe_addstr(stdscr, iy, ix,
+                    "Changes save automatically · j/k move · Enter cycles/edits/actions · e edits text · Esc closes",
+                    c_blue, iw)
+        visible_rows = max(1, ih - 1)
+        start = 0
+        if app.settings_index >= visible_rows:
+            start = app.settings_index - visible_rows + 1
+        label_w = min(20, max(12, int(iw * 0.22)))
+        value_w = min(32, max(12, int(iw * 0.34)))
+        hint_x = label_w + value_w + 2
+        for row_offset in range(visible_rows):
+            idx = start + row_offset
+            if idx >= len(rows):
+                break
+            row = rows[idx]
+            y = iy + 1 + row_offset
+            selected = idx == app.settings_index
+            value = row["value"]
+            if app.editing_setting == row["key"]:
+                value = "[" + app.edit_buffer + "▏]"
+            label = row["label"][:label_w - 1]
+            value = value[:max(1, value_w - 1)]
+            line = f"{label:<{label_w}}{value:<{value_w}}"
+            hint = row["hint"] if hint_x + 8 < iw else ""
+            line = (line + hint).ljust(iw)[:iw]
+            attr = curses.A_REVERSE | curses.A_BOLD if selected else 0
+            safe_addstr(stdscr, y, ix, line, attr, iw)
+    else:
+        left_w = max(34, int(total_w * 0.58))
+        right_x = left_w + 1
+        right_w = total_w - right_x
+        if right_w < 18:
+            right_w = max(0, total_w - left_w - 1)
+        if app.quality_mode:
+            ep_title = app.pending_episode["title"] if app.pending_episode else ""
+            show_title = app.selected_title["title"] if app.selected_title else ""
+            left_title = f"Qualities — {show_title} · {ep_title}".strip(" —")
+        elif app.episode_mode:
+            show_title = app.selected_title["title"] if app.selected_title else ""
+            left_title = f"Episodes — {show_title}".strip(" —")
+        elif app.saved_view:
+            left_title = "Saved"
+        elif app.results:
+            left_title = "Results"
+        else:
+            left_title = f"Discover · {app.mode.upper()}"
+        if app.results:
+            left_title += f"  [{app.selected + 1}/{len(app.results)}]"
+        draw_box(stdscr, main_y, 0, main_h, left_w, title=left_title, accent=c_blue,
+                 title_attr=c_cyan | curses.A_BOLD)
+        if right_w >= 18:
+            draw_box(stdscr, main_y, right_x, main_h, right_w, title="Details",
+                     accent=c_blue, title_attr=c_cyan | curses.A_BOLD)
+
+        # ---- results list ------------------------------------------------
+        iy = main_y + 1
+        ix = 2
+        iw = left_w - 4
+        ih = main_h - 2
+        if not app.results:
+            msg = "No results yet. Press / and type a title to search."
+            if app.episode_mode:
+                msg = "No episodes loaded. Esc goes back."
+            if app.quality_mode:
+                msg = "No quality options loaded. Esc goes back."
+            safe_addstr(stdscr, iy + 1, ix, msg, c_blue, iw)
+        else:
+            app.selected = max(0, min(app.selected, len(app.results) - 1))
+            row_h = 2 if ih >= 6 else 1
+            visible = max(1, ih // row_h)
+            start = 0
+            if app.selected >= visible:
+                start = app.selected - visible + 1
+            for row in range(visible):
+                idx = start + row
+                if idx >= len(app.results):
+                    break
+                item = app.results[idx]
+                selected = idx == app.selected
+                y = iy + row * row_h
+                if selected:
+                    attr = curses.A_REVERSE | curses.A_BOLD
+                    prefix = "› "
+                else:
+                    attr = 0
+                    prefix = "  "
+                if row_h == 2:
+                    title_text = (prefix + item["title"]).ljust(iw)[:iw]
+                    safe_addstr(stdscr, y, ix, title_text, attr, iw)
+                    sub = item.get("subtitle", "")
+                    sub_prefix = "  " if not selected else "  "
+                    sub_text = (sub_prefix + sub).ljust(iw)[:iw]
+                    if selected:
+                        safe_addstr(stdscr, y + 1, ix, sub_text, curses.A_REVERSE, iw)
+                    else:
+                        safe_addstr(stdscr, y + 1, ix, sub_text, c_blue, iw)
+                else:
+                    line = (prefix + item["title"] + " — " + item.get("subtitle", "")).ljust(iw)[:iw]
+                    safe_addstr(stdscr, y, ix, line, attr if selected else 0, iw)
+            if len(app.results) > visible:
+                bar_x = left_w - 2
+                bar_y = iy
+                bar_h = ih
+                thumb = max(1, int(bar_h * visible / max(1, len(app.results))))
+                thumb_start = int((bar_h - thumb) * (app.selected / max(1, len(app.results) - 1)))
+                for r in range(bar_h):
+                    ch = "█" if thumb_start <= r < thumb_start + thumb else "░"
+                    safe_addstr(stdscr, bar_y + r, bar_x, ch, c_blue)
+
+        # ---- details panel ----------------------------------------------
+        if right_w >= 18 and app.results:
+            item = app.results[app.selected]
+            rx = right_x + 2
+            rw = right_w - 4
+            ry = main_y + 1
+            rh = main_h - 2
+            is_fav = any(f["url"] == item["url"] and f["provider"] == item["provider"]
+                         for f in app.favorites)
+            lines = []
+            for ln in wrap_text(item["title"], rw):
+                lines.append((ln, c_cyan | curses.A_BOLD))
+            lines.append(("", 0))
+            badge = "Provider  " + item["provider"] + ("  ★ Favorite" if is_fav else "")
+            lines.append((badge, c_yellow))
+            if item.get("size"):
+                lines.append((f"Size      {item['size']}", c_green | curses.A_BOLD))
+            if item.get("sizes"):
+                sizes_text = " · ".join(item["sizes"])
+                for i, ln in enumerate(wrap_text("Sizes     " + sizes_text, rw)):
+                    lines.append((ln, c_green if i == 0 else c_blue))
+            if item.get("quality"):
+                lines.append((f"Quality   {_quality_label(item['quality'])}", c_yellow))
+            if item.get("number") is not None:
+                try:
+                    num = int(item["number"]) if float(item["number"]).is_integer() else item["number"]
+                except Exception:
+                    num = item["number"]
+                lines.append((f"Episode   #{num}", 0))
+            if item.get("filename"):
+                for i, ln in enumerate(wrap_text("Release   " + item["filename"], rw)):
+                    lines.append((ln, c_blue))
+            elif item.get("subtitle"):
+                for i, ln in enumerate(wrap_text("Info      " + item["subtitle"], rw)):
+                    lines.append((ln, c_blue))
+            lines.append(("", 0))
+            url = item.get("url", "")
+            for ln in wrap_text(url, rw):
+                lines.append((ln, c_blue))
+            for i, (text, attr) in enumerate(lines[:rh]):
+                safe_addstr(stdscr, ry + i, rx, text, attr, rw)
+
+    # ---- footer ----------------------------------------------------------
+    if app.quality_mode:
+        help_text = "Enter/p play · d download · Esc back to episodes · q quit"
+    elif app.episode_mode:
+        help_text = "Enter/p pick quality or play · d download · a download all · s Syncplay · Esc back · o settings · q quit"
+    else:
+        help_text = "Enter open · / search · r repeat · c continue · Tab mode · f fav · F favs · h history · o settings · q quit"
+    if active_jobs:
+        job = active_jobs[0]
+        fraction, detail = job.snapshot()
+        label = job.label
+        if len(active_jobs) > 1:
+            label = f"{len(active_jobs)} downloads · {label}"
+        bar_w = max(12, min(30, total_w // 4))
+        if fraction is None:
+            inner = max(4, bar_w - 4)
+            pos = int(time.time() * 8) % inner
+            bar = "░" * pos + "████" + "░" * max(0, inner - pos - 4)
+            pct_text = "…"
+        else:
+            filled = max(0, min(bar_w, int(round(bar_w * fraction))))
+            bar = "█" * filled + "░" * (bar_w - filled)
+            pct_text = f"{int(round(fraction * 100))}%"
+        detail = (detail or "").strip()
+        line = f" {label}  [{bar}] {pct_text}  {detail}   (x cancels)"
+        safe_addstr(stdscr, h - 4, 1, line, c_green | curses.A_BOLD, total_w - 2)
+    busy_words = ("Searching", "Loading", "Resolving", "Preparing", "Connecting", "Downloading", "Starting")
+    status_prefix = "… " if any(word in app.status for word in busy_words) else "● "
+    safe_addstr(stdscr, h - 3, 1, status_prefix + app.status,
+                c_yellow | (curses.A_BOLD if status_prefix == "… " else 0), total_w - 2)
+    safe_addstr(stdscr, h - 2, 1, help_text, c_cyan, total_w - 2)
+    safe_addstr(stdscr, h - 1, 1,
+                "Quick toggles: l player · v quality · b sub/dub · t theme · x cancel download · q quit",
+                c_blue, total_w - 2)
+    stdscr.refresh()
+
+
+def record_last_watch(app, show, episode):
+    app.last_watch = {"title": copy.deepcopy(show), "episode": copy.deepcopy(episode)}
+    app.history = [h for h in app.history if not (h["url"] == show["url"] and h["provider"] == show["provider"])]
+    app.history.insert(0, copy.deepcopy(show))
+    app.history = app.history[:100]
+    app.save()
+
+
+def handle_event(app, stdscr, event):
+    kind = event[0]
+    if kind == "error":
+        app.status = f"Provider error: {event[1]}"
+        return
+    if kind == "notice":
+        app.status = event[1]
+        return
+    if kind == "result":
+        what, payload = event[1], event[2]
+        if what == "search":
+            app.selected = 0
+            app.results = payload
+            app.status = f"{len(payload)} results · Enter open · / search · Tab mode · o settings · q quit"
+        elif what == "episodes":
+            app.selected = 0
+            app.results = payload
+            app.status = f"{len(payload)} episodes · Enter/p play · d download · a all · Esc back"
+        elif what == "releases":
+            app.results = payload
+            app.selected = 0
+            app.quality_mode = True
+            app.episode_mode = True
+            ep_title = app.pending_episode["title"] if app.pending_episode else ""
+            app.status = f"Choose quality for {ep_title} · Enter/p play · d download · Esc back"
+        elif what == "notice":
+            app.status = str(payload)
+        elif what == "action":
+            marker, stream, show, episode = payload
+            provider = show["provider"]
+            if marker == "play":
+                app.status = "Starting player…"
+                draw(stdscr, app)
+                play_stream(stdscr, app, stream, provider)
+            elif marker == "syncplay":
+                try:
+                    play_syncplay(stream, app)
+                    app.status = "Syncplay opened"
+                except Exception as e:
+                    app.status = f"Could not launch Syncplay: {e}"
+            elif marker == "download":
+                root = app.download_path()
+                target_dir, base_name, output = resolve_download_target(
+                    root, show, episode, stream["url"], provider)
+                existing = existing_download(target_dir, base_name)
+                if existing:
+                    app.status = f"Already downloaded: {existing}"
+                    return
+                anime = provider == "Miruro" or str(show.get("subtitle", "")).startswith("Anime")
+                workers = app.parallel_downloads
+                dl_quality = app.download_quality_str()
+
+                def job(job_obj):
+                    prepare_target_dir(root, target_dir)
+                    download_media(stream, output, provider, anime, job=job_obj,
+                                   workers=workers, progress_key="main", quality=dl_quality)
+                    return f"Downloaded to {output}"
+                spawn_job(app, f"Downloading {base_name}…", job)
+
+
+def process_event(app, stdscr, event):
+    if event[0] == "result" and event[1] == "__action__":
+        marker, stream, show, episode = event[2]
+        handle_event(app, stdscr, ("result", "action", (marker, stream, show, episode)))
+    else:
+        handle_event(app, stdscr, event)
+
+
+def run_tui(stdscr):
+    curses.noecho()
+    curses.cbreak()
+    stdscr.keypad(True)
+    try:
+        curses.curs_set(0)
+    except Exception:
+        pass
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_YELLOW, -1)
+        curses.init_pair(3, curses.COLOR_BLUE, -1)
+        curses.init_pair(4, curses.COLOR_GREEN, -1)
+    except Exception:
+        pass
+    app = App()
+    stdscr.timeout(50)
+
+    while True:
+        draw(stdscr, app)
+        try:
+            key = stdscr.getch()
+        except KeyboardInterrupt:
+            break
+        if key == -1:
+            while True:
+                try:
+                    event = app.q.get_nowait()
+                except queue.Empty:
+                    break
+                process_event(app, stdscr, event)
+            continue
+
+        if key == ord('x') and not app.searching and not app.editing_setting:
+            cancel_active_downloads(app)
+            continue
+
+        if app.settings_open:
+            if app.editing_setting:
+                if key in (10, 13):
+                    value = app.edit_buffer.strip()
+                    if app.editing_setting == "download_dir" and value:
+                        app.download_dir = value
+                    elif app.editing_setting == "audio_languages" and value:
+                        app.audio_languages = value
+                    app.save()
+                    app.status = f"Saved {app.editing_setting}"
+                    app.editing_setting = None
+                    app.edit_buffer = ""
+                elif key == 27:
+                    app.editing_setting = None
+                    app.edit_buffer = ""
+                    app.status = "Edit cancelled"
+                elif key in (8, 127, curses.KEY_BACKSPACE):
+                    app.edit_buffer = app.edit_buffer[:-1]
+                elif 32 <= key <= 126:
+                    app.edit_buffer += chr(key)
+                continue
+            rows = settings_rows(app)
+            if app.settings_index >= len(rows):
+                app.settings_index = len(rows) - 1
+            if key in (27, ord('o')):
+                app.settings_open = False
+            elif key == ord('q'):
+                break
+            elif key in (curses.KEY_UP, ord('k')):
+                app.settings_index = (app.settings_index - 1) % len(rows)
+            elif key in (curses.KEY_DOWN, ord('j')):
+                app.settings_index = (app.settings_index + 1) % len(rows)
+            elif key in (ord('l'), ord('v'), ord('b'), ord('t')):
+                quick = {ord('l'): "player", ord('v'): "quality", ord('b'): "dubbed", ord('t'): "light_theme"}[key]
+                cycle_setting(app, quick, 1)
+                for i, row in enumerate(rows):
+                    if row["key"] == quick:
+                        app.settings_index = i
+                        break
+                row = settings_rows(app)[app.settings_index]
+                app.status = f"{row['label']}: {row['value']}"
+            elif key in (curses.KEY_LEFT, ord('h')):
+                row = rows[app.settings_index]
+                if row["kind"] == "cycle":
+                    cycle_setting(app, row["key"], -1)
+                    row = settings_rows(app)[app.settings_index]
+                    app.status = f"{row['label']}: {row['value']}"
+            elif key == ord('e'):
+                row = rows[app.settings_index]
+                if row["kind"] == "text":
+                    app.editing_setting = row["key"]
+                    app.edit_buffer = row["value"]
+                    app.status = f"Editing {row['label']} · Enter save · Esc cancel"
+            elif key in (10, 13, 32, curses.KEY_RIGHT):
+                row = rows[app.settings_index]
+                kind = row["kind"]
+                if kind == "cycle":
+                    cycle_setting(app, row["key"], 1)
+                    row = settings_rows(app)[app.settings_index]
+                    app.status = f"{row['label']}: {row['value']}"
+                elif kind == "text":
+                    app.editing_setting = row["key"]
+                    app.edit_buffer = row["value"]
+                    app.status = f"Editing {row['label']} · Enter save · Esc cancel"
+                elif kind == "action":
+                    action = row["key"]
+                    if action == "clear_history":
+                        app.history = []
+                        app.last_watch = None
+                        app.save()
+                        app.status = "Watch history cleared"
+                    elif action == "clear_favorites":
+                        app.favorites = []
+                        app.save()
+                        app.status = "Favorites cleared"
+                    elif action == "reset_settings":
+                        reset_settings(app)
+                        app.status = "Settings reset to defaults"
+            continue
+
+        if app.searching:
+            if key in (10, 13):
+                app.searching = False
+                query = app.query.strip()
+                if not query:
+                    app.status = "Enter a search query first"
+                    continue
+                app.add_recent(query)
+                app.episode_mode = False
+                app.saved_view = False
+                app.selected_title = None
+                app.results = []
+                app.selected = 0
+                app.status = f"Searching {app.mode.upper()} sources…"
+                app.spawn("search", lambda m=app.mode, q=query: search_all(m, q))
+            elif key == 27:
+                app.searching = False
+                app.query = ""
+            elif key in (8, 127, curses.KEY_BACKSPACE):
+                app.query = app.query[:-1]
+            elif 32 <= key <= 126:
+                app.query += chr(key)
+            continue
+
+        if key == ord('q'):
+            break
+        elif key == ord('/'):
+            app.searching = True
+        elif key == 27:
+            if app.quality_mode:
+                app.quality_mode = False
+                app.results = copy.deepcopy(app.episode_list_cache)
+                app.selected = min(app.episode_index_cache, max(0, len(app.results) - 1))
+                app.pending_episode = None
+                app.status = f"{len(app.results)} episodes · Enter/p choose quality · d download · a all · Esc back"
+            elif app.episode_mode:
+                app.episode_mode = False
+                if app.selected_title:
+                    app.results = [app.selected_title]
+                    app.selected = 0
+                app.selected_title = None
+            elif app.saved_view:
+                app.saved_view = False
+                app.results = []
+                app.selected = 0
+                app.status = "Search / · Favorites F · History h · Continue c"
+            else:
+                app.searching = False
+                app.query = ""
+        elif key == ord('r'):
+            if app.recent_queries:
+                app.query = app.recent_queries[0]
+                app.searching = True
+            else:
+                app.status = "No recent search yet"
+        elif key == ord('f') and not app.episode_mode:
+            if app.results:
+                item = app.results[app.selected]
+                existing = [i for i, f in enumerate(app.favorites)
+                            if f["url"] == item["url"] and f["provider"] == item["provider"]]
+                if existing:
+                    app.favorites.pop(existing[0])
+                    app.status = "Removed from favorites"
+                else:
+                    app.favorites.append(copy.deepcopy(item))
+                    app.status = "Added to favorites"
+                app.save()
+        elif key == ord('F'):
+            app.episode_mode = False
+            app.selected_title = None
+            app.results = copy.deepcopy(app.favorites)
+            app.selected = 0
+            app.saved_view = True
+            app.status = f"{len(app.results)} favorites · Esc back"
+        elif key == ord('h'):
+            app.episode_mode = False
+            app.selected_title = None
+            app.results = copy.deepcopy(app.history)
+            app.selected = 0
+            app.saved_view = True
+            app.status = f"{len(app.results)} recent titles · Esc back"
+        elif key == ord('t'):
+            app.light_theme = not app.light_theme
+            app.save()
+            app.status = f"Theme: {'light' if app.light_theme else 'dark'}"
+        elif key == ord('l'):
+            app.player = "mpv" if app.player == "vlc" else "vlc"
+            app.save()
+            app.status = f"Player: {'VLC' if app.player == 'vlc' else 'mpv'}"
+        elif key == ord('o'):
+            app.settings_open = True
+        elif key == ord('v'):
+            app.quality = (app.quality + 1) % len(QUALITIES)
+            app.save()
+            app.status = f"Quality: {app.quality_str()}"
+        elif key == ord('b'):
+            app.dubbed = not app.dubbed
+            app.save()
+            app.status = f"Audio: {'dub' if app.dubbed else 'sub'}"
+        elif key == ord('c'):
+            if app.last_watch:
+                show = app.last_watch["title"]
+                episode = app.last_watch["episode"]
+                app.status = f"Resuming {show['title']} · {episode['title']}…"
+                quality, mode = app.quality_str(), app.audio_mode()
+                def job(s=show, e=episode, q=quality, m=mode):
+                    stream = resolve_for(s, e, q, m)
+                    return ("play", stream, s, e)
+                app.spawn("__action__", job)
+            else:
+                app.status = "Nothing to continue yet"
+        elif key in (curses.KEY_UP, ord('k')) and app.results:
+            app.selected = max(0, app.selected - 1)
+        elif key in (curses.KEY_DOWN, ord('j')) and app.results:
+            app.selected = min(len(app.results) - 1, app.selected + 1)
+        elif key == 9:
+            app.next_mode()
+        elif key in (10, 13):
+            if not app.episode_mode:
+                if app.results:
+                    item = copy.deepcopy(app.results[app.selected])
+                    app.selected_title = item
+                    app.episode_mode = True
+                    app.saved_view = False
+                    app.results = []
+                    app.selected = 0
+                    app.status = f"Loading {item['subtitle']}…"
+                    app.spawn("episodes", lambda it=item: episodes_for(it))
+            else:
+                if app.selected_title and app.results:
+                    show, episode = app.selected_title, copy.deepcopy(app.results[app.selected])
+                    if show["provider"] == "FourKHdHub" and not app.quality_mode and not episode.get("release"):
+                        app.episode_list_cache = copy.deepcopy(app.results)
+                        app.episode_index_cache = app.selected
+                        app.pending_episode = episode
+                        app.status = f"Loading qualities for {episode['title']}…"
+                        app.spawn("releases", lambda s=show, e=episode: releases_for_4khdhub(s, e))
+                        continue
+                    record_last_watch(app, show, app.pending_episode if app.quality_mode and app.pending_episode else episode)
+                    app.status = "Resolving stream…"
+                    quality, mode = app.quality_str(), app.audio_mode()
+                    def job(s=show, e=episode, q=quality, m=mode):
+                        stream = resolve_for(s, e, q, m)
+                        return ("play", stream, s, e)
+                    app.spawn("__action__", job)
+        elif key in (ord('p'), ord('d'), ord('s')) and app.episode_mode:
+            if app.selected_title and app.results:
+                show, episode = app.selected_title, copy.deepcopy(app.results[app.selected])
+                if show["provider"] == "FourKHdHub" and not app.quality_mode and not episode.get("release"):
+                    app.episode_list_cache = copy.deepcopy(app.results)
+                    app.episode_index_cache = app.selected
+                    app.pending_episode = episode
+                    app.status = f"Loading qualities for {episode['title']}…"
+                    app.spawn("releases", lambda s=show, e=episode: releases_for_4khdhub(s, e))
+                    continue
+                actual_episode = app.pending_episode if app.quality_mode and app.pending_episode else episode
+                record_last_watch(app, show, actual_episode)
+                marker = {ord('p'): "play", ord('d'): "download", ord('s'): "syncplay"}[key]
+                app.status = {"play": "Resolving stream…", "download": "Preparing download…",
+                              "syncplay": "Connecting to Syncplay…"}[marker]
+                quality = app.download_quality_str() if marker == "download" else app.quality_str()
+                mode = app.audio_mode()
+                resolve_ep = episode
+                if app.quality_mode and app.pending_episode:
+                    # keep release item for resolution but preserve episode title in the action event
+                    resolve_ep = copy.deepcopy(episode)
+                def job(s=show, e=resolve_ep, q=quality, m=mode, mk=marker, ae=actual_episode):
+                    stream = resolve_for(s, e, q, m)
+                    return (mk, stream, s, ae)
+                app.spawn("__action__", job)
+        elif key == ord('a') and app.episode_mode and not app.quality_mode:
+            if app.selected_title:
+                show = copy.deepcopy(app.selected_title)
+                episodes = copy.deepcopy(app.results)
+                quality, mode = app.download_quality_str(), app.audio_mode()
+                download_root = app.download_path()
+                parallel = app.parallel_downloads
+                def job(job_obj, s=show, eps=episodes, q=quality, m=mode, root=download_root, par=parallel):
+                    provider = s["provider"]
+                    anime = provider == "Miruro" or str(s.get("subtitle", "")).startswith("Anime")
+                    job_obj.set_batch_total(len(eps))
+                    count = 0
+                    skipped = 0
+                    errors = []
+                    lock = threading.Lock()
+                    stop = threading.Event()
+
+                    def one(index, ep):
+                        nonlocal count, skipped
+                        if job_obj.cancelled() or stop.is_set():
+                            return
+                        key = f"{index}:{ep.get('title') or index}"
+                        try:
+                            stream = resolve_for(s, ep, q, m)
+                            if job_obj.cancelled() or stop.is_set():
+                                return
+                            target_dir, base_name, output = resolve_download_target(
+                                root, s, ep, stream["url"], provider)
+                            existing = existing_download(target_dir, base_name)
+                            if existing:
+                                with lock:
+                                    skipped += 1
+                                job_obj.advance_batch()
+                                app.q.put(("notice", f"Skipped existing: {existing.name} · {job_obj.batch_done}/{len(eps)}"))
+                                return
+                            prepare_target_dir(root, target_dir)
+                            download_media(stream, output, provider, anime, job=job_obj,
+                                           workers=1, progress_key=key, quality=q)
+                            job_obj.clear_progress(key)
+                            with lock:
+                                count += 1
+                            done = job_obj.advance_batch()
+                            app.q.put(("notice", f"Downloading episodes… {done}/{len(eps)} (press x to cancel)"))
+                        except Exception as e:
+                            job_obj.clear_progress(key)
+                            with lock:
+                                errors.append(str(e))
+                            stop.set()
+
+                    workers = max(1, min(par, len(eps))) if eps else 1
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [pool.submit(one, i, ep) for i, ep in enumerate(eps)]
+                        for fut in concurrent.futures.as_completed(futures):
+                            try:
+                                fut.result()
+                            except Exception as e:
+                                with lock:
+                                    errors.append(str(e))
+                                stop.set()
+                    if job_obj.cancelled():
+                        return f"Download cancelled after {count} episodes"
+                    if errors:
+                        return f"Downloaded {count} episodes; stopped: {errors[0]}"
+                    extra = f" ({skipped} already existed)" if skipped else ""
+                    return f"Downloaded {count} episodes{extra} to {root}"
+                spawn_job(app, f"Downloading {len(episodes)} episodes ({quality}/{mode})…", job)
+        # drain queue after key handling
+        while True:
+            try:
+                event = app.q.get_nowait()
+            except queue.Empty:
+                break
+            process_event(app, stdscr, event)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print("nomm — terminal media browser\n\nRun: nomm\nKeys inside: / search · Enter open · Tab mode · p play · d download · a download all · q quit")
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] == "--version":
+        print("nomm (python)")
+        return 0
+    try:
+        curses.wrapper(run_tui)
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        print(f"nomm error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

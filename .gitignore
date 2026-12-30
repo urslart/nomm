@@ -1,0 +1,39 @@
+# Old Rust implementation (kept locally, not part of the Python project)
+/src/
+/target/
+/Cargo.toml
+/Cargo.lock
+
+# Internal notes / handoff docs
+info.md
+codex.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Optional Go bridge build output
+bridge/nomm-bridge
+bridge/nomm-bridge.exe
+
+# Download / temp artifacts
+*.part
+*.ytdl
+.part-Frag*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
