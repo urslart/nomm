@@ -108,17 +108,17 @@ Write-Ok "Using Python $($Info.Version) ($($Info.Exe) $($Info.Prefix -join ' '))
 
 Write-Step "Installing required tools (VLC, mpv, ffmpeg, yt-dlp, Go)"
 if (Have-Command "winget") {
-    foreach ($id in @("VideoLAN.VLC", "shinchiro.mpv", "yt-dlp.yt-dlp", "Gyan.FFmpeg", "GoLang.Go")) {
+    foreach ($id in @("VideoLAN.VLC", "shinchiro.mpv", "yt-dlp.yt-dlp", "Gyan.FFmpeg", "OpenJS.NodeJS.LTS")) {
         Write-Info "-> winget install $id ..."
         winget install -e --id $id --accept-package-agreements --accept-source-agreements
     }
 } elseif (Have-Command "choco") {
-    foreach ($pkg in @("vlc", "mpv", "ffmpeg", "yt-dlp", "golang")) {
+    foreach ($pkg in @("vlc", "mpv", "ffmpeg", "yt-dlp", "nodejs-lts")) {
         Write-Info "-> choco install $pkg ..."
         choco install -y $pkg
     }
 } elseif (Have-Command "scoop") {
-    foreach ($pkg in @("vlc", "mpv", "ffmpeg", "yt-dlp", "go")) {
+    foreach ($pkg in @("vlc", "mpv", "ffmpeg", "yt-dlp", "nodejs-lts")) {
         Write-Info "-> scoop install $pkg ..."
         scoop install $pkg
     }
@@ -142,7 +142,33 @@ Copy-Item -Force (Join-Path $Here "nomm") (Join-Path $InstallDir "nomm.py")
 if (Test-Path (Join-Path $Here "bridge")) {
     Copy-Item -Recurse -Force (Join-Path $Here "bridge") (Join-Path $InstallDir "bridge")
 }
+foreach ($extra in @("vega_bridge.js", "package.json", "package-lock.json")) {
+    $srcExtra = Join-Path $Here $extra
+    if (Test-Path $srcExtra) { Copy-Item -Force $srcExtra (Join-Path $InstallDir $extra) }
+}
 Write-Ok "copied to $InstallDir"
+if (Have-Command "npm") {
+    Write-Info "-> npm install --omit=dev (Vega provider bridge: cheerio)"
+    Push-Location $InstallDir
+    npm install --omit=dev
+    Pop-Location
+    Write-Ok "Node bridge dependencies installed"
+} else {
+    Write-Warn2 "node/npm not found; Vega JS providers need Node.js and cheerio"
+}
+if ($env:NOMM_WITH_GOANIME -eq "1") {
+    if ((Have-Command "go") -and (Test-Path (Join-Path $InstallDir "bridge\main.go"))) {
+        Write-Info "-> go build GoAnime bridge (optional)"
+        Push-Location (Join-Path $InstallDir "bridge")
+        go build -o nomm-bridge.exe .
+        $goCode = $LASTEXITCODE
+        Pop-Location
+        if ($goCode -eq 0) { Write-Ok "GoAnime bridge built" }
+        else { Write-Warn2 "GoAnime bridge build failed; GoAnime disabled" }
+    } else {
+        Write-Warn2 "go not found; install Go to build optional GoAnime bridge"
+    }
+}
 
 $BinDir = Join-Path $env:USERPROFILE ".local\bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null

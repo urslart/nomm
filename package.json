@@ -1,0 +1,9 @@
+{
+  "name": "nomm-bridges",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Node bridge for running Vega JS provider modules",
+  "dependencies": {
+    "cheerio": "^1.0.0"
+  }
+}

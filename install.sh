@@ -92,6 +92,35 @@ install_python_deps() {
     esac
 }
 
+install_node_bridge() {
+    if [ ! -f "$DIR/package.json" ]; then return 0; fi
+    if have npm && have node; then
+        say "  → npm install --omit=dev (Vega provider bridge: cheerio)"
+        if (cd "$DIR" && npm install --omit=dev 2>&1); then
+            say "  ✓ Node bridge dependencies installed"
+        else
+            say "  ! npm install failed; Vega JS providers may be unavailable"
+        fi
+    else
+        say "  ! node/npm not found; Vega JS providers (Zenda-Cross/vega-providers etc.) need Node.js + cheerio"
+    fi
+}
+
+build_go_bridge() {
+    [ "${NOMM_WITH_GOANIME:-0}" = "1" ] || return 0
+    if [ ! -f "$DIR/bridge/main.go" ]; then return 0; fi
+    if have go; then
+        say "  → go build GoAnime bridge (optional; NOMM_WITH_GOANIME=1)"
+        if (cd "$DIR/bridge" && go build -o nomm-bridge .); then
+            say "  ✓ GoAnime bridge built"
+        else
+            say "  ! GoAnime bridge build failed; GoAnime provider stays disabled"
+        fi
+    else
+        say "  ! go not found; install Go first to build the optional GoAnime bridge"
+    fi
+}
+
 ensure_path_block() {
     rc="$1"
     [ -f "$rc" ] || return 0
@@ -140,7 +169,7 @@ verify_install() {
     else
         say "  Python: MISSING"
     fi
-    for tool in vlc mpv yt-dlp ffmpeg go; do
+    for tool in vlc mpv yt-dlp ffmpeg; do
         if have "$tool"; then say "  $tool: $(command -v "$tool")"; else say "  $tool: not found (optional/feature-limited)"; fi
     done
     if have nomm; then say "  launcher: $(command -v nomm)"; else say "  launcher: run export PATH=\"\$HOME/.local/bin:\$PATH\" or restart shell"; fi
@@ -186,7 +215,7 @@ if is_termux; then
             say "  → requesting Android storage access (termux-setup-storage)..."
             termux-setup-storage >/dev/null 2>&1 || true
         fi
-        for p in python ffmpeg mpv yt-dlp termux-api golang; do
+        for p in python ffmpeg mpv yt-dlp termux-api nodejs; do
             say "  → installing $p ..."
             if pkg install -y "$p"; then
                 say "  ✓ $p"
@@ -197,6 +226,12 @@ if is_termux; then
     fi
     step "Installing Python packages"
     install_python_deps
+    step "Installing Node bridge (Vega JS providers)"
+    install_node_bridge
+    if [ "${NOMM_WITH_GOANIME:-0}" = "1" ]; then
+        step "Building GoAnime bridge (optional)"
+        build_go_bridge
+    fi
     step "Installing nomm launcher"
     link_launcher
     verify_install
@@ -210,7 +245,7 @@ fi
 if [ "$OSNAME" = "Darwin" ]; then
     step "macOS detected; installing tools with Homebrew"
     if have brew; then
-        for p in python mpv ffmpeg yt-dlp go; do
+        for p in python mpv ffmpeg yt-dlp; do
             say "  → brew install $p ..."
             brew install "$p" || say "  ! brew install $p failed"
         done
@@ -221,6 +256,12 @@ if [ "$OSNAME" = "Darwin" ]; then
     fi
     step "Installing Python packages"
     install_python_deps
+    step "Installing Node bridge (Vega JS providers)"
+    install_node_bridge
+    if [ "${NOMM_WITH_GOANIME:-0}" = "1" ]; then
+        step "Building GoAnime bridge (optional)"
+        build_go_bridge
+    fi
     step "Installing nomm launcher"
     link_launcher
     verify_install
@@ -232,27 +273,35 @@ step "Linux detected; installing system tools"
 if have apt-get; then
     say "  → apt-get update ..."
     run_root apt-get update || true
-    install_pkgs "apt-get install -y" python3 python3-pip ffmpeg mpv vlc yt-dlp golang-go
+    install_pkgs "apt-get install -y" python3 python3-pip ffmpeg mpv vlc yt-dlp nodejs npm
 elif have dnf; then
-    install_pkgs "dnf install -y" python3 python3-pip ffmpeg mpv vlc yt-dlp golang
+    install_pkgs "dnf install -y" python3 python3-pip ffmpeg mpv vlc yt-dlp nodejs npm
 elif have yum; then
-    install_pkgs "yum install -y" python3 python3-pip ffmpeg mpv vlc yt-dlp golang
+    install_pkgs "yum install -y" python3 python3-pip ffmpeg mpv vlc yt-dlp nodejs npm
 elif have pacman; then
-    install_pkgs "pacman -S --needed --noconfirm" python python-pip ffmpeg mpv vlc yt-dlp go
+    install_pkgs "pacman -S --needed --noconfirm" python python-pip ffmpeg mpv vlc yt-dlp nodejs npm
 elif have zypper; then
-    install_pkgs "zypper --non-interactive install" python3 python3-pip ffmpeg mpv vlc yt-dlp go
+    install_pkgs "zypper --non-interactive install" python3 python3-pip ffmpeg mpv vlc yt-dlp nodejs npm
 elif have apk; then
-    install_pkgs "apk add --no-cache" python3 py3-pip ffmpeg mpv yt-dlp go
+    install_pkgs "apk add --no-cache" python3 py3-pip ffmpeg mpv yt-dlp nodejs npm
 elif have xbps-install; then
-    install_pkgs "xbps-install -Sy" python3 python3-pip ffmpeg mpv vlc yt-dlp go
+    install_pkgs "xbps-install -Sy" python3 python3-pip ffmpeg mpv vlc yt-dlp nodejs
 elif have emerge; then
-    install_pkgs "emerge -n" dev-lang/python dev-python/pip media-video/ffmpeg media-video/mpv media-video/vlc net-misc/yt-dlp dev-lang/go
+    install_pkgs "emerge -n" dev-lang/python dev-python/pip media-video/ffmpeg media-video/mpv media-video/vlc net-misc/yt-dlp net-libs/nodejs
 else
     say "  ! Unknown package manager; install python3, pip, ffmpeg, mpv, yt-dlp manually."
 fi
 
 step "Installing Python packages"
 install_python_deps
+
+step "Installing Node bridge (Vega JS providers)"
+install_node_bridge
+
+if [ "${NOMM_WITH_GOANIME:-0}" = "1" ]; then
+    step "Building GoAnime bridge (optional)"
+    build_go_bridge
+fi
 
 py=$(find_python || true)
 if [ -n "${py:-}" ] && ! have yt-dlp; then

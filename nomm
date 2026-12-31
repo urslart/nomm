@@ -1163,21 +1163,31 @@ def resolve_miruro(item, episode, mode):
 # ---------------------------------------------------------------------------
 # GoAnime bridge, Stremio, M3U, Internet Archive
 # ---------------------------------------------------------------------------
+def _bridge_binary_paths():
+    bridge_dir = APP_DIR / "bridge"
+    name = "nomm-bridge.exe" if IS_WINDOWS else "nomm-bridge"
+    return [
+        bridge_dir / name,
+        Path.home() / ".cache/nomm" / name,
+    ]
+
+
+def goanime_bridge_available():
+    override = os.environ.get("NOMM_GO_BRIDGE")
+    if override and Path(override).is_file():
+        return True
+    return any(p.is_file() for p in _bridge_binary_paths())
+
+
 def _bridge_cmd(args):
     bridge_dir = APP_DIR / "bridge"
-    binary = bridge_dir / ("nomm-bridge.exe" if IS_WINDOWS else "nomm-bridge")
-    if binary.exists():
-        base = [str(binary)]
-    else:
-        go_exe = find_executable("go")
-        if not go_exe:
-            raise ProviderError("GoAnime requires Go (install 'go' / 'golang' or set NOMM_GO_BRIDGE)")
-        override = os.environ.get("NOMM_GO_BRIDGE")
-        if override and Path(override).is_file():
-            base = [override]
-        else:
-            base = [go_exe, "run", "."]
-    return base + args, bridge_dir
+    override = os.environ.get("NOMM_GO_BRIDGE")
+    if override and Path(override).is_file():
+        return [override] + args, bridge_dir
+    for candidate in _bridge_binary_paths():
+        if candidate.is_file():
+            return [str(candidate)] + args, bridge_dir
+    raise ProviderError("GoAnime bridge is optional and not built")
 
 
 def _run_bridge(args, timeout=180):
@@ -1369,15 +1379,19 @@ def search_archive(query):
 # ---------------------------------------------------------------------------
 # Provider aggregation
 # ---------------------------------------------------------------------------
-def search_all(mode, query):
-    providers = [("Miruro", lambda: search_miruro(query)), ("GoAnime", lambda: search_goanime(query, mode))] \
-        if mode == "Anime" else [
+def search_all(mode, query, external_sources=None):
+    if mode == "Anime":
+        providers = [("Miruro", lambda: search_miruro(query))]
+    else:
+        providers = [
             ("4KHDHub", lambda: search_4khdhub(query)),
-            ("GoAnime", lambda: search_goanime(query, mode)),
             ("Stremio", lambda: search_stremio(query)),
             ("M3U", lambda: search_m3u(query)),
             ("Internet Archive", lambda: search_archive(query)),
         ]
+    if goanime_bridge_available():
+        providers.append(("GoAnime", lambda: search_goanime(query, mode)))
+    providers.extend(external_search_tasks(external_sources or [], mode, query))
     out = queue.Queue()
     for name, fn in providers:
         def run(name=name, fn=fn):
@@ -1434,6 +1448,8 @@ def episodes_for(item):
         return episodes_miruro(item)
     if provider == "GoAnime":
         return episodes_goanime(item)
+    if provider == "External":
+        return external_episodes(item)
     return [copy.deepcopy(item)]
 
 
@@ -1452,7 +1468,815 @@ def resolve_for(show, episode, quality, mode):
                 "cookie": show.get("cookie"), "user_agent": show.get("user_agent")}
     if provider == "InternetArchive":
         return {"url": show["url"], "referer": None, "origin": None, "cookie": None, "user_agent": None}
+    if provider == "External":
+        return external_resolve(show, episode, quality)
     raise ProviderError(f"Unknown provider {provider}")
+
+
+# ---------------------------------------------------------------------------
+# External providers (Stremio addon manifests + nomm JSON provider manifests)
+# ---------------------------------------------------------------------------
+def _json_path(data, path):
+    if not path:
+        return data
+    cur = data
+    for part in str(path).split("."):
+        if isinstance(cur, dict):
+            if part not in cur:
+                return None
+            cur = cur[part]
+        elif isinstance(cur, list):
+            if part.isdigit() and int(part) < len(cur):
+                cur = cur[int(part)]
+            else:
+                return None
+        else:
+            return None
+    return cur
+
+
+def _html_pick(node, spec):
+    if not spec:
+        return ""
+    if "@" in spec:
+        sel, attr = spec.rsplit("@", 1)
+        target = node.select_one(sel) if sel.strip() else node
+        return (target.get(attr) or "").strip() if target else ""
+    target = node.select_one(spec) if spec not in ("text", "") else node
+    if target is None and spec == "text":
+        target = node
+    return collapse(target.get_text(" ")) if target else ""
+
+
+def _generic_filter_ok(row, flt):
+    if not isinstance(flt, dict):
+        return True
+    val = _json_path(row, flt.get("path", ""))
+    val_s = str(val if val is not None else "")
+    if "equals" in flt and val_s != str(flt["equals"]):
+        return False
+    if "contains" in flt and str(flt["contains"]).lower() not in val_s.lower():
+        return False
+    if "ends_with" in flt and not val_s.lower().endswith(str(flt["ends_with"]).lower()):
+        return False
+    if "starts_with" in flt and not val_s.lower().startswith(str(flt["starts_with"]).lower()):
+        return False
+    return True
+
+
+def _template_url(template, values):
+    text = str(template)
+    for key, value in values.items():
+        encoded = urllib.parse.quote(str(value), safe="") if key == "query" else str(value)
+        text = text.replace("{" + key + "}", encoded)
+    return text
+
+
+def _generic_http(config, values):
+    url = _template_url(config["url"], values)
+    method = str(config.get("method", "GET")).upper()
+    headers = dict(config.get("headers") or {})
+    if not any(k.lower() == "user-agent" for k in headers):
+        headers["User-Agent"] = UA_BROWSER
+    sess = session()
+    try:
+        if method == "POST":
+            body = config.get("body")
+            if isinstance(body, (dict, list)):
+                r = sess.post(url, headers=headers, json=body, timeout=20)
+            else:
+                r = sess.post(url, headers=headers, data=body or "", timeout=20)
+        else:
+            r = sess.get(url, headers=headers, timeout=20)
+    except Exception as e:
+        raise ProviderError(str(e))
+    if not r.ok:
+        raise ProviderError(f"HTTP {r.status_code} from {url.split('?')[0]}")
+    return r
+
+
+def _generic_items(response, config):
+    fmt = str(config.get("format", "json")).lower()
+    items = []
+    flt = config.get("filter")
+    if fmt == "json":
+        try:
+            data = response.json()
+        except Exception as e:
+            raise ProviderError(f"invalid JSON response: {e}")
+        raw = _json_path(data, config.get("items")) if config.get("items") else data
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            raise ProviderError("provider manifest list path returned no items")
+        for row in raw:
+            if not _generic_filter_ok(row, flt):
+                continue
+            title_spec = config.get("title", "title")
+            title_val = _json_path(row, title_spec) if title_spec else ""
+            ident_spec = config.get("id")
+            ident_val = _json_path(row, ident_spec) if ident_spec else None
+            if ident_val is None:
+                link_spec = config.get("link", "url")
+                ident_val = _json_path(row, link_spec) if link_spec else None
+            if ident_val is None or str(ident_val) == "":
+                continue
+            sub_spec = config.get("subtitle")
+            sub_val = _json_path(row, sub_spec) if sub_spec else ""
+            items.append({
+                "id": str(ident_val),
+                "title": collapse(str(title_val or ident_val)),
+                "subtitle": collapse(str(sub_val or "")),
+            })
+    else:
+        soup = BeautifulSoup(response.text, "html.parser")
+        selector = config.get("item_selector") or config.get("items") or "a"
+        for node in soup.select(selector):
+            title = _html_pick(node, config.get("title", "text"))
+            ident = _html_pick(node, config.get("id", config.get("link", "attr:href")))
+            if not ident:
+                continue
+            subtitle = _html_pick(node, config.get("subtitle", ""))
+            items.append({
+                "id": ident,
+                "title": title or ident,
+                "subtitle": subtitle,
+            })
+    return items
+
+
+def _generic_streams(config, values):
+    response = _generic_http(config, values)
+    rows = _generic_items(response, config)
+    streams = []
+    link_template = config.get("link_template")
+    for row in rows:
+        link = row["id"]
+        if link_template:
+            link = _template_url(link_template, {**values, "link": link, "id": values.get("id", "")})
+        elif link.startswith("/"):
+            link = urllib.parse.urljoin(response.url, link)
+        try:
+            link = validate_playback_url(link)
+        except Exception:
+            continue
+        streams.append({
+            "url": link,
+            "title": row["title"],
+            "subtitle": row["subtitle"],
+            "referer": config.get("referer"),
+            "origin": config.get("origin"),
+            "cookie": config.get("cookie"),
+            "user_agent": config.get("user_agent"),
+        })
+    return streams
+
+
+def _pick_stream(streams, quality):
+    if not streams:
+        raise ProviderError("provider returned no playable streams")
+    desired = {"1080p": 1080, "720p": 720, "480p": 480, "360p": 360}.get(quality, 0)
+
+    def score(stream):
+        text = f"{stream.get('title','')} {stream.get('subtitle','')} {stream.get('url','')}"
+        q = _detect_quality(text)
+        if desired == 0:
+            return (1, q)
+        if q == desired:
+            return (2, 0)
+        if 0 < q < desired:
+            return (1, desired - q)
+        if q > desired:
+            return (0, q - desired)
+        return (-1, 0)
+
+    return max(streams, key=score)
+
+
+def _stream_release_items(base_item, streams):
+    out = []
+    for idx, stream in enumerate(streams):
+        item = copy.deepcopy(base_item)
+        item["external_stream"] = stream
+        item["url"] = f"{base_item.get('url','external')}|play|{idx}"
+        item["title"] = stream.get("title") or f"Stream {idx + 1}"
+        subtitle = stream.get("subtitle") or host_of(stream.get("url", "")) or "direct"
+        item["subtitle"] = subtitle
+        item["number"] = None
+        item["release"] = True
+        out.append(item)
+    return out
+
+
+def stremio_base(source_url):
+    url = str(source_url or "").rstrip("/")
+    if url.endswith("/manifest.json"):
+        return url[:-len("/manifest.json")]
+    if url.endswith("manifest.json"):
+        return url[:-len("manifest.json")].rstrip("/")
+    return url
+
+
+def stremio_search(source, mode, query):
+    manifest = source.get("manifest") or {}
+    base = stremio_base(source.get("url", ""))
+    catalogs = manifest.get("catalogs") or []
+    selected = []
+    for cat in catalogs:
+        if not isinstance(cat, dict):
+            continue
+        typ = str(cat.get("type", "")).lower()
+        cid = str(cat.get("id", "")).lower()
+        cname = str(cat.get("name", "")).lower()
+        if mode == "Anime":
+            if "anime" in typ or "anime" in cid or "anime" in cname:
+                selected.append(cat)
+        elif typ in ("movie", "series") or "movie" in typ or "series" in typ:
+            selected.append(cat)
+    if not selected:
+        selected = [c for c in catalogs if isinstance(c, dict)][:4]
+    items = []
+    seen = set()
+    encoded_query = urllib.parse.quote(query, safe="")
+    for cat in selected[:4]:
+        typ = cat.get("type") or ("anime" if mode == "Anime" else "movie")
+        cid = cat.get("id") or "top"
+        candidates = [
+            f"{base}/catalog/{typ}/{cid}/search={encoded_query}.json",
+            f"{base}/catalog/{typ}/{cid}.json?search={encoded_query}",
+        ]
+        response = None
+        for url in candidates:
+            try:
+                r = session().get(url, timeout=15)
+                if r.ok:
+                    response = r
+                    break
+            except Exception:
+                continue
+        if response is None:
+            continue
+        try:
+            metas = response.json().get("metas") or []
+        except Exception:
+            continue
+        for meta in metas:
+            mid = str(meta.get("id") or "")
+            title = meta.get("name") or meta.get("title") or ""
+            if not mid or not title or (typ, mid) in seen:
+                continue
+            seen.add((typ, mid))
+            year = meta.get("releaseInfo") or meta.get("year") or ""
+            kind = "Anime" if mode == "Anime" else ("Movie" if typ == "movie" else "Series")
+            label = f"Stremio · {source.get('name', 'Addon')}"
+            items.append({
+                "title": title,
+                "subtitle": f"{kind} · {label}" + (f" · {year}" if year else ""),
+                "url": f"external|{source.get('url','')}|stremio|{typ}|{mid}",
+                "number": None,
+                "provider": "External",
+                "provider_label": label,
+                "external_engine": "stremio",
+                "external_source": source.get("url", ""),
+                "external_type": typ,
+                "external_id": mid,
+                "referer": None, "origin": None, "cookie": None, "user_agent": None,
+            })
+    return items
+
+
+def stremio_streams(item):
+    base = stremio_base(item.get("external_source", ""))
+    typ = item.get("external_type") or "movie"
+    mid = item.get("external_id")
+    if not base or not mid:
+        raise ProviderError("invalid Stremio addon reference")
+    url = f"{base}/stream/{typ}/{urllib.parse.quote(str(mid), safe='')}.json"
+    try:
+        r = session().get(url, timeout=20)
+    except Exception as e:
+        raise ProviderError(str(e))
+    if not r.ok:
+        raise ProviderError(f"HTTP {r.status_code} from Stremio addon")
+    try:
+        streams = r.json().get("streams") or []
+    except Exception as e:
+        raise ProviderError(f"invalid Stremio stream response: {e}")
+    out = []
+    for stream in streams:
+        link = stream.get("url") or stream.get("externalUrl")
+        if not link:
+            continue
+        hints = ((stream.get("behaviorHints") or {}).get("proxyHeaders") or {}).get("request") or {}
+        lower = {str(k).lower(): v for k, v in hints.items()}
+        out.append({
+            "url": link,
+            "title": collapse(str(stream.get("title") or stream.get("name") or "Stream")),
+            "subtitle": collapse(str(stream.get("name") or "")) or host_of(link),
+            "referer": lower.get("referer"),
+            "origin": lower.get("origin"),
+            "cookie": lower.get("cookie"),
+            "user_agent": lower.get("user-agent"),
+        })
+    return out
+
+
+def search_generic_provider(source, provider, mode, query):
+    cfg = provider.get("search")
+    if not cfg:
+        raise ProviderError(f"{provider.get('name', 'provider')} has no search configuration")
+    media = [str(m).lower() for m in (provider.get("media") or ["all"])]
+    if "all" not in media:
+        if mode == "Anime" and not any("anime" in m for m in media):
+            return []
+        if mode != "Anime" and not any(m in ("movies", "movie", "series", "tv") for m in media):
+            return []
+    response = _generic_http(cfg, {"query": query})
+    rows = _generic_items(response, cfg)
+    label = f"{provider.get('name') or provider.get('id')} · {source.get('name', 'External')}"
+    media_label = "Anime" if mode == "Anime" else "Movies / Series"
+    items = []
+    for row in rows:
+        items.append({
+            "title": row["title"],
+            "subtitle": f"{media_label} · {label}" + (f" · {row['subtitle']}" if row["subtitle"] else ""),
+            "url": f"external|{source.get('url','')}|{provider.get('id')}|{row['id']}",
+            "number": None,
+            "provider": "External",
+            "provider_label": label,
+            "external_engine": "nomm",
+            "external_source": source.get("url", ""),
+            "external_provider_id": provider.get("id"),
+            "external_config": copy.deepcopy(provider),
+            "external_id": row["id"],
+            "referer": None, "origin": None, "cookie": None, "user_agent": None,
+        })
+    return items
+
+
+def external_episodes(item):
+    engine = item.get("external_engine")
+    if engine == "stremio":
+        if str(item.get("external_type", "")).lower() == "series":
+            base = stremio_base(item.get("external_source", ""))
+            mid = item.get("external_id")
+            try:
+                r = session().get(f"{base}/meta/series/{urllib.parse.quote(str(mid), safe='')}.json", timeout=20)
+                videos = (r.json().get("meta") or {}).get("videos") or [] if r.ok else []
+            except Exception:
+                videos = []
+            if videos:
+                out = []
+                for video in videos:
+                    vid = str(video.get("id") or "")
+                    if not vid:
+                        continue
+                    season = video.get("season") or 0
+                    episode = video.get("episode") or 0
+                    title = video.get("title") or (f"S{int(season):02d}E{int(episode):02d}" if episode else vid)
+                    child = copy.deepcopy(item)
+                    child.update({
+                        "title": title,
+                        "subtitle": f"S{int(season):02d}E{int(episode):02d} · {item.get('provider_label','Stremio')}".strip(),
+                        "url": item.get("url", "external") + f"|ep|{vid}",
+                        "external_id": vid,
+                        "number": episode or None,
+                    })
+                    out.append(child)
+                return out
+        streams = stremio_streams(item)
+        if streams:
+            return _stream_release_items(item, streams)
+        return [item]
+    if engine == "vega":
+        return vega_episodes(item)
+    if engine == "nomm":
+        cfg = item.get("external_config") or {}
+        episodes_cfg = cfg.get("episodes")
+        if episodes_cfg:
+            response = _generic_http(episodes_cfg, {"id": item.get("external_id", ""), "query": item.get("title", "")})
+            rows = _generic_items(response, episodes_cfg)
+            out = []
+            for row in rows:
+                child = copy.deepcopy(item)
+                child.update({
+                    "title": row["title"],
+                    "subtitle": row["subtitle"] or item.get("subtitle", ""),
+                    "url": item.get("url", "external") + f"|ep|{row['id']}",
+                    "external_id": row["id"],
+                    "external_parent_id": item.get("external_id"),
+                    "number": None,
+                })
+                out.append(child)
+            return out or [item]
+        stream_cfg = cfg.get("stream")
+        if stream_cfg:
+            try:
+                streams = _generic_streams(stream_cfg, {"id": item.get("external_id", ""),
+                                                         "parent": item.get("external_parent_id") or item.get("external_id", ""),
+                                                         "query": item.get("title", "")})
+                if streams:
+                    return _stream_release_items(item, streams)
+            except Exception:
+                pass
+        return [item]
+    return [item]
+
+
+def external_resolve(show, episode, quality):
+    source_item = episode if episode.get("external_engine") else show
+    if source_item.get("external_stream"):
+        stream = source_item["external_stream"]
+        return {"url": stream["url"], "referer": stream.get("referer"),
+                "origin": stream.get("origin"), "cookie": stream.get("cookie"),
+                "user_agent": stream.get("user_agent")}
+    engine = source_item.get("external_engine")
+    if engine == "stremio":
+        streams = stremio_streams(source_item)
+        chosen = _pick_stream(streams, quality)
+        return {"url": chosen["url"], "referer": chosen.get("referer"),
+                "origin": chosen.get("origin"), "cookie": chosen.get("cookie"),
+                "user_agent": chosen.get("user_agent")}
+    if engine == "vega":
+        streams = vega_fetch_streams(source_item, source_item.get("external_vega_link") or source_item.get("external_link"),
+                                      source_item.get("external_type"))
+        chosen = _pick_stream(streams, quality)
+        return {"url": chosen["url"], "referer": chosen.get("referer"),
+                "origin": chosen.get("origin"), "cookie": chosen.get("cookie"),
+                "user_agent": chosen.get("user_agent")}
+    if engine == "nomm":
+        cfg = source_item.get("external_config") or {}
+        stream_cfg = cfg.get("stream")
+        if not stream_cfg:
+            raise ProviderError("provider has no stream configuration")
+        parent = source_item.get("external_parent_id") or source_item.get("external_id", "")
+        streams = _generic_streams(stream_cfg, {
+            "id": source_item.get("external_id", ""),
+            "parent": parent,
+            "query": show.get("title", ""),
+        })
+        chosen = _pick_stream(streams, quality)
+        return {"url": chosen["url"], "referer": chosen.get("referer"),
+                "origin": chosen.get("origin"), "cookie": chosen.get("cookie"),
+                "user_agent": chosen.get("user_agent")}
+    raise ProviderError("unknown external provider reference")
+
+
+def github_candidates(value):
+    parsed = urllib.parse.urlsplit(value)
+    if (parsed.hostname or "").lower() != "github.com":
+        return []
+    segs = [seg for seg in parsed.path.split("/") if seg]
+    if len(segs) < 2:
+        return []
+    owner = segs[0]
+    repo = segs[1].replace(".git", "")
+    if len(segs) >= 5 and segs[2] == "blob":
+        branch = segs[3]
+        path = "/".join(segs[4:])
+        return [f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"]
+    branch = None
+    subpath = ""
+    if len(segs) >= 4 and segs[2] == "tree":
+        branch = segs[3]
+        subpath = "/".join(segs[4:])
+    elif len(segs) >= 4 and segs[2] == "raw":
+        branch = segs[3]
+        subpath = "/".join(segs[4:])
+    if subpath:
+        if subpath.lower().endswith(".json"):
+            files = [subpath]
+        else:
+            base = subpath.rstrip("/")
+            files = [f"{base}/manifest.json", f"{base}/nomm.json", f"{base}/providers.json"]
+    else:
+        files = ["manifest.json", "nomm.json", "providers.json", "providers/index.json"]
+    branches = [branch] if branch else ["main", "master"]
+    out = []
+    for br in branches:
+        for f in files:
+            out.append(f"https://raw.githubusercontent.com/{owner}/{repo}/{br}/{f}")
+    return out
+
+
+VEGA_DEFAULT_ENABLED = {
+    "4khdhub", "internetArchive", "movieBoxWeb", "netflixMirror",
+    "primeMirror", "disneyMirror", "hdhub4u", "katmovies",
+}
+
+
+def run_vega_bridge(action, module_base, value, version, **kwargs):
+    node = find_executable("node")
+    if not node:
+        raise ProviderError("Vega JS providers need Node.js (install node/nodejs and run npm install)")
+    bridge = APP_DIR / "vega_bridge.js"
+    if not bridge.is_file():
+        raise ProviderError("vega_bridge.js is missing; reinstall nomm")
+    payload = {
+        "action": action,
+        "base_url": module_base,
+        "value": value,
+        "version": str(version or "1"),
+        **{k: v for k, v in kwargs.items() if v is not None},
+    }
+    try:
+        proc = subprocess.run([node, str(bridge)], input=json.dumps(payload),
+                              capture_output=True, text=True, timeout=90)
+    except Exception as e:
+        raise ProviderError(f"Vega bridge failed: {e}")
+    if proc.returncode != 0:
+        raise ProviderError(f"Vega bridge error: {_last_line(proc.stderr or proc.stdout)}")
+    try:
+        data = json.loads(proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "{}")
+    except Exception as e:
+        raise ProviderError(f"Vega bridge returned invalid JSON: {e}")
+    if data.get("error"):
+        raise ProviderError(f"Vega provider: {data['error']}")
+    return data
+
+
+def _vega_provider(source):
+    return (source or {}).get("provider") or {}
+
+
+def search_vega_provider(source, mode, query):
+    provider = _vega_provider(source)
+    value = provider.get("id")
+    module_base = provider.get("module_base")
+    if not value or not module_base:
+        raise ProviderError("invalid Vega provider entry")
+    data = run_vega_bridge("search", module_base, value,
+                           provider.get("version", "1"), query=query)
+    posts = data.get("posts") or []
+    label = source.get("name") or f"Vega · {value}"
+    items = []
+    for post in posts[:40]:
+        if not isinstance(post, dict):
+            continue
+        link = post.get("link") or post.get("url")
+        title = str(post.get("title") or post.get("name") or "").strip()
+        if not link or not title:
+            continue
+        year = post.get("cornerTag") or post.get("year") or post.get("releaseInfo") or ""
+        media_type = post.get("type") or provider.get("type") or "global"
+        subtitle = f"{label}" + (f" · {year}" if year else "")
+        items.append({
+            "title": title,
+            "subtitle": subtitle,
+            "url": f"external|{source.get('url','')}|vega|{value}|{link}",
+            "number": None,
+            "provider": "External",
+            "provider_label": label,
+            "external_engine": "vega",
+            "external_source": source.get("url", ""),
+            "external_provider": copy.deepcopy(provider),
+            "external_link": str(link),
+            "external_type": str(media_type),
+            "external_post": copy.deepcopy(post),
+            "referer": None, "origin": None, "cookie": None, "user_agent": None,
+        })
+    return items
+
+
+def vega_fetch_meta(item):
+    provider = item.get("external_provider") or {}
+    data = run_vega_bridge("meta", provider.get("module_base"), provider.get("id"),
+                           provider.get("version", "1"), link=item.get("external_link"))
+    return data.get("meta") or {}
+
+
+def vega_fetch_streams(item, link=None, media_type=None):
+    provider = item.get("external_provider") or {}
+    data = run_vega_bridge("stream", provider.get("module_base"), provider.get("id"),
+                           provider.get("version", "1"),
+                           link=link or item.get("external_link"),
+                           type=media_type or item.get("external_type") or "movie")
+    streams = []
+    for stream in data.get("streams") or []:
+        if not isinstance(stream, dict):
+            continue
+        url = stream.get("link") or stream.get("url")
+        if not url:
+            continue
+        headers = stream.get("headers") or {}
+        lower = {str(k).lower(): v for k, v in headers.items()}
+        streams.append({
+            "url": str(url),
+            "title": collapse(str(stream.get("server") or stream.get("quality") or "Stream"))
+                     + (f" · {stream.get('quality')}" if stream.get("quality") else ""),
+            "subtitle": collapse(str(stream.get("type") or host_of(str(url)) or "")),
+            "referer": lower.get("referer") or lower.get("referrer"),
+            "origin": lower.get("origin"),
+            "cookie": lower.get("cookie"),
+            "user_agent": lower.get("user-agent"),
+        })
+    return streams
+
+
+def vega_episodes(item):
+    try:
+        meta = vega_fetch_meta(item)
+    except Exception:
+        meta = {}
+    meta_type = str(meta.get("type") or item.get("external_type") or "movie")
+    releases = []
+    for entry in meta.get("linkList") or []:
+        if not isinstance(entry, dict):
+            continue
+        quality = entry.get("quality") or ""
+        direct_links = entry.get("directLinks") or []
+        if direct_links:
+            for dl in direct_links:
+                if not isinstance(dl, dict):
+                    continue
+                link = dl.get("link") or dl.get("url")
+                if not link:
+                    continue
+                title = collapse(str(dl.get("title") or entry.get("title") or "Release"))
+                child = copy.deepcopy(item)
+                child.update({
+                    "title": title,
+                    "subtitle": f"{quality} · {item.get('provider_label','Vega')}".strip(" ·"),
+                    "url": f"{item.get('url','external')}|vega|{len(releases)}",
+                    "number": None,
+                    "release": True,
+                    "quality": _detect_quality(title + " " + quality),
+                    "external_vega_link": str(link),
+                    "external_type": meta_type,
+                })
+                releases.append(child)
+        elif entry.get("link"):
+            title = collapse(str(entry.get("title") or "Release"))
+            child = copy.deepcopy(item)
+            child.update({
+                "title": title,
+                "subtitle": f"{quality} · {item.get('provider_label','Vega')}".strip(" ·"),
+                "url": f"{item.get('url','external')}|vega|{len(releases)}",
+                "number": None,
+                "release": True,
+                "quality": _detect_quality(title + " " + quality),
+                "external_vega_link": str(entry.get("link")),
+                "external_type": meta_type,
+            })
+            releases.append(child)
+    if releases:
+        return releases
+    # fallback: resolve the item link directly into stream choices
+    try:
+        streams = vega_fetch_streams(item, item.get("external_link"), meta_type)
+        if streams:
+            return _stream_release_items(item, streams)
+    except Exception:
+        pass
+    return [item]
+
+
+def fetch_external_source(value):
+    value = value.strip().strip('"').strip("'")
+    if not value:
+        raise ProviderError("empty source URL")
+    local = None
+    try:
+        candidate = Path(value).expanduser()
+        if candidate.is_file():
+            local = candidate
+    except Exception:
+        local = None
+    data = None
+    manifest_url = None
+    if local is not None:
+        try:
+            data = json.loads(local.read_text(errors="replace"))
+        except Exception as e:
+            raise ProviderError(f"invalid JSON manifest: {e}")
+        manifest_url = str(local.resolve())
+    else:
+        if not value.startswith(("http://", "https://")):
+            raise ProviderError("enter an http(s) manifest URL or a local JSON manifest path")
+        candidates = []
+        parsed = urllib.parse.urlsplit(value)
+        host = (parsed.hostname or "").lower()
+        if host == "github.com":
+            candidates.extend(github_candidates(value))
+        else:
+            if value.rstrip("/").endswith(".json"):
+                candidates.append(value)
+            else:
+                candidates.append(value.rstrip("/") + "/manifest.json")
+                candidates.append(value)
+        last_error = None
+        for url in candidates:
+            try:
+                r = session().get(url, timeout=20)
+                if r.ok:
+                    data = r.json()
+                    manifest_url = r.url
+                    break
+                last_error = f"HTTP {r.status_code} from {url}"
+            except Exception as e:
+                last_error = str(e)
+        if data is None:
+            raise ProviderError(f"could not load manifest: {last_error or 'no response'}")
+    derived_name = "External source"
+    if manifest_url:
+        parts = urllib.parse.urlsplit(manifest_url)
+        derived_name = parts.path.rstrip("/").split("/")[-2] if parts.path.rstrip("/").endswith((".json",)) and len(parts.path.strip("/").split("/")) >= 2 else (parts.hostname or "External source")
+    # Vega provider repository manifest: top-level array with {value, display_name, version}
+    if isinstance(data, list):
+        vega_entries = [e for e in data if isinstance(e, dict) and e.get("value")]
+        if vega_entries:
+            if not (manifest_url or "").startswith(("http://", "https://")):
+                raise ProviderError("Vega JS providers must be added from an http(s) URL")
+            group_name = None
+            for entry in data:
+                if isinstance(entry, dict) and entry.get("type") == "source" and entry.get("name"):
+                    group_name = str(entry["name"])
+                    break
+            group_name = group_name or derived_name
+            base = manifest_url[:-len("/manifest.json")] if manifest_url.endswith("/manifest.json") else                 (manifest_url[:-len("manifest.json")].rstrip("/") if manifest_url.endswith("manifest.json") else manifest_url.rstrip("/"))
+            sources = []
+            for entry in vega_entries:
+                value = str(entry.get("value"))
+                if not value:
+                    continue
+                display = str(entry.get("display_name") or entry.get("name") or value)
+                version = str(entry.get("version") or "1")
+                ptype = str(entry.get("type") or "global").lower()
+                path = str(entry.get("path") or f"dist/{value}").strip("/")
+                module_base = f"{base}/{path}"
+                enabled_default = value in VEGA_DEFAULT_ENABLED
+                sources.append({
+                    "url": manifest_url,
+                    "name": f"{group_name} · {display}",
+                    "group": group_name,
+                    "engine": "vega",
+                    "provider": {
+                        "id": value,
+                        "name": display,
+                        "version": version,
+                        "type": ptype,
+                        "module_base": module_base,
+                        "path": path,
+                        "hasSettings": bool(entry.get("hasSettings")),
+                    },
+                    "enabled": bool(enabled_default),
+                    "added_at": time.time(),
+                })
+            if not sources:
+                raise ProviderError("Vega manifest has no providers")
+            return sources
+        providers = [p for p in data if isinstance(p, dict) and p.get("id")]
+        data = {"name": derived_name, "providers": providers}
+    if not isinstance(data, dict):
+        raise ProviderError("manifest must be a JSON object")
+    if "providers" not in data and "resources" not in data and data.get("id") and any(
+            k in data for k in ("search", "stream", "episodes")):
+        single = data
+        data = {"name": single.get("name") or derived_name, "providers": [single]}
+    if isinstance(data.get("providers"), list):
+        providers = [p for p in data["providers"] if isinstance(p, dict) and p.get("id")]
+        if not providers:
+            raise ProviderError("nomm manifest has no valid providers")
+        return {
+            "url": manifest_url or value,
+            "name": data.get("name") or derived_name,
+            "engine": "nomm",
+            "providers": providers,
+            "enabled": True,
+            "added_at": time.time(),
+        }
+    if isinstance(data, dict) and "resources" in data and "types" in data:
+        if not (manifest_url or "").startswith(("http://", "https://")):
+            raise ProviderError("Stremio addon manifests must be added from an http(s) URL")
+        return {
+            "url": manifest_url,
+            "name": data.get("name") or "Stremio addon",
+            "engine": "stremio",
+            "manifest": data,
+            "enabled": True,
+            "added_at": time.time(),
+        }
+    raise ProviderError("unsupported manifest JSON (expected Stremio addon manifest or nomm providers JSON)")
+
+
+def external_search_tasks(sources, mode, query):
+    tasks = []
+    for source in sources or []:
+        if not isinstance(source, dict) or not source.get("enabled", True):
+            continue
+        engine = source.get("engine")
+        if engine == "stremio":
+            tasks.append((f"Stremio:{source.get('name', 'addon')}",
+                          lambda s=source: stremio_search(s, mode, query)))
+        elif engine == "nomm":
+            for provider in source.get("providers") or []:
+                if isinstance(provider, dict) and provider.get("id"):
+                    tasks.append((f"{source.get('name', 'source')}:{provider.get('name', provider.get('id'))}",
+                                  lambda s=source, p=provider: search_generic_provider(s, p, mode, query)))
+        elif engine == "vega":
+            tasks.append((f"Vega:{source.get('name', 'provider')}",
+                          lambda s=source: search_vega_provider(s, mode, query)))
+    return tasks
 
 
 # ---------------------------------------------------------------------------
@@ -1464,6 +2288,7 @@ DEFAULT_STATE = {
     "download_dir": str(DOWNLOAD_DIR), "download_quality": 0,
     "parallel_downloads": 3, "audio_languages": "en,pt-BR,pt",
     "subtitles": True, "remember_position": True, "startup_mode": "Anime",
+    "external_sources": [],
 }
 QUALITIES = ["best", "1080p", "720p", "480p", "360p"]
 DOWNLOAD_QUALITIES = ["same", "best", "1080p", "720p", "480p", "360p"]
@@ -1506,6 +2331,8 @@ def load_state():
         state["theme"] = "Latte" if state.get("light_theme") else "Mocha"
     state["subtitles"] = bool(state.get("subtitles", True))
     state["remember_position"] = bool(state.get("remember_position", True))
+    if not isinstance(state.get("external_sources"), list):
+        state["external_sources"] = []
     return state
 
 
@@ -2564,6 +3391,11 @@ class App:
         self.subtitles = bool(saved.get("subtitles", True))
         self.remember_position = bool(saved.get("remember_position", True))
         self.startup_mode = saved.get("startup_mode", "Anime")
+        self.external_sources = copy.deepcopy(saved.get("external_sources") or [])
+        self.external_open = False
+        self.external_index = 0
+        self.external_adding = False
+        self.external_input = ""
         self.recent_queries = saved.get("recent_queries") or []
         self._applied_theme = None
         self.jobs = []
@@ -2583,6 +3415,7 @@ class App:
             "audio_languages": self.audio_languages,
             "subtitles": self.subtitles, "remember_position": self.remember_position,
             "startup_mode": self.startup_mode,
+            "external_sources": self.external_sources,
         })
         save_state(state)
 
@@ -2659,6 +3492,7 @@ def settings_rows(app):
         {"key": "theme", "label": "Theme", "value": app.theme, "kind": "cycle", "hint": "t cycles themes"},
         {"key": "clear_history", "label": "Clear watch history", "value": f"{len(app.history)} entries", "kind": "action", "hint": "Enter clears"},
         {"key": "clear_favorites", "label": "Clear favorites", "value": f"{len(app.favorites)} entries", "kind": "action", "hint": "Enter clears"},
+        {"key": "external_providers", "label": "External providers", "value": f"{sum(1 for s in app.external_sources if s.get('enabled', True))}/{len(app.external_sources)} enabled" if app.external_sources else "none added", "kind": "action", "hint": "Enter manage"},
         {"key": "reset_settings", "label": "Reset settings", "value": "defaults", "kind": "action", "hint": "Enter resets"},
     ]
 
@@ -2821,7 +3655,56 @@ def draw(stdscr, app):
     if main_h < 5:
         main_h = 5
 
-    if app.settings_open:
+    if app.external_open:
+        draw_box(stdscr, main_y, 0, main_h, total_w, title="External Providers", accent=c_blue,
+                 title_attr=c_cyan | curses.A_BOLD)
+        iy = main_y + 1
+        ix = 2
+        iw = total_w - 4
+        ih = main_h - 2
+        safe_addstr(stdscr, iy, ix,
+                    "Add Stremio addon manifest URLs or nomm providers JSON (URL/path) · a add · d remove · Enter toggle · r refresh · Esc back",
+                    c_blue, iw)
+        y = iy + 1
+        if app.external_adding:
+            prompt = f"Add source URL or JSON path: {app.external_input}▏"
+            safe_addstr(stdscr, y, ix, prompt.ljust(iw)[:iw], curses.A_REVERSE | curses.A_BOLD, iw)
+            y += 1
+        sources = app.external_sources
+        if not sources:
+            safe_addstr(stdscr, y + 1, ix,
+                        "No external providers yet. Press a to add a Stremio addon manifest or a nomm provider JSON file.",
+                        c_blue, iw)
+        else:
+            app.external_index = max(0, min(app.external_index, len(sources) - 1))
+            available_rows = max(1, (main_y + main_h - 1 - y) // 2)
+            start = 0
+            if app.external_index >= available_rows:
+                start = app.external_index - available_rows + 1
+            for offset in range(available_rows):
+                idx = start + offset
+                if idx >= len(sources):
+                    break
+                src = sources[idx]
+                selected = idx == app.external_index
+                enabled = src.get("enabled", True)
+                engine = src.get("engine", "?")
+                if engine == "stremio":
+                    info = f"{len((src.get('manifest') or {}).get('catalogs') or [])} catalogs"
+                else:
+                    info = f"{len(src.get('providers') or [])} providers"
+                line1 = f"{'●' if enabled else '○'} {src.get('name', 'source')}  [{engine}]  · {info}"
+                if engine == "vega":
+                    prov = src.get("provider") or {}
+                    line2 = f"   {prov.get('id', '')} v{prov.get('version', '')} · {src.get('url', '')}"
+                else:
+                    line2 = f"   {src.get('url', '')}"
+                row_y = y + offset * 2
+                attr = curses.A_REVERSE | curses.A_BOLD if selected else 0
+                safe_addstr(stdscr, row_y, ix, line1.ljust(iw)[:iw], attr, iw)
+                safe_addstr(stdscr, row_y + 1, ix, line2.ljust(iw)[:iw],
+                            curses.A_REVERSE if selected else c_blue, iw)
+    elif app.settings_open:
         draw_box(stdscr, main_y, 0, main_h, total_w, title="Settings", accent=c_blue,
                  title_attr=c_cyan | curses.A_BOLD)
         rows = settings_rows(app)
@@ -2952,7 +3835,7 @@ def draw(stdscr, app):
             for ln in wrap_text(item["title"], rw):
                 lines.append((ln, c_cyan | curses.A_BOLD))
             lines.append(("", 0))
-            badge = "Provider  " + item["provider"] + ("  ★ Favorite" if is_fav else "")
+            badge = "Provider  " + str(item.get("provider_label") or item["provider"]) + ("  ★ Favorite" if is_fav else "")
             lines.append((badge, c_yellow))
             if item.get("size"):
                 lines.append((f"Size      {item['size']}", c_green | curses.A_BOLD))
@@ -2982,7 +3865,9 @@ def draw(stdscr, app):
                 safe_addstr(stdscr, ry + i, rx, text, attr, rw)
 
     # ---- footer ----------------------------------------------------------
-    if app.quality_mode:
+    if app.external_open:
+        help_text = "External providers: a add · d remove · Enter toggle · r refresh · Esc back · q quit"
+    elif app.quality_mode:
         help_text = "Enter/p play · d download · Esc back to episodes · q quit"
     elif app.episode_mode:
         help_text = "Enter/p pick quality or play · d download · a download all · s Syncplay · Esc back · o settings · q quit"
@@ -3044,6 +3929,53 @@ def handle_event(app, stdscr, event):
             app.selected = 0
             app.results = payload
             app.status = f"{len(payload)} episodes · Enter/p play · d download · a all · Esc back"
+        elif what in ("__external_add__", "__external_refresh__"):
+            new_sources = payload if isinstance(payload, list) else [payload]
+            if not new_sources:
+                app.status = "No providers found in manifest"
+            elif len(new_sources) > 1 or new_sources[0].get("engine") == "vega":
+                manifest_url = new_sources[0].get("url")
+                old_enabled = {}
+                for old in app.external_sources:
+                    key = (old.get("url"), (old.get("provider") or {}).get("id"))
+                    old_enabled[key] = old.get("enabled", True)
+                if what == "__external_refresh__":
+                    app.external_sources = [s for s in app.external_sources if s.get("url") != manifest_url]
+                    for src in new_sources:
+                        key = (src.get("url"), (src.get("provider") or {}).get("id"))
+                        if key in old_enabled:
+                            src["enabled"] = old_enabled[key]
+                else:
+                    existing_keys = {(s.get("url"), (s.get("provider") or {}).get("id"))
+                                     for s in app.external_sources}
+                    new_sources = [src for src in new_sources
+                                   if (src.get("url"), (src.get("provider") or {}).get("id")) not in existing_keys]
+                    app.external_sources.extend(new_sources)
+                    if what == "__external_add__" and len(new_sources) == 0:
+                        app.status = "That provider source is already added"
+                        return
+                if what == "__external_refresh__":
+                    app.external_sources.extend(new_sources)
+                app.external_index = 0
+                app.save()
+                verb = "Added" if what == "__external_add__" else "Refreshed"
+                group = new_sources[0].get("group") or new_sources[0].get("name", "source")
+                enabled_count = sum(1 for src in new_sources if src.get("enabled"))
+                app.status = f"{verb} {len(new_sources)} providers from {group} ({enabled_count} enabled)"
+            else:
+                source = new_sources[0]
+                key = (source.get("url"), (source.get("provider") or {}).get("id"))
+                existing = [i for i, s in enumerate(app.external_sources)
+                            if (s.get("url"), (s.get("provider") or {}).get("id")) == key]
+                if existing:
+                    app.external_sources[existing[0]] = source
+                    app.external_index = existing[0]
+                else:
+                    app.external_sources.append(source)
+                    app.external_index = len(app.external_sources) - 1
+                app.save()
+                verb = "Added" if what == "__external_add__" else "Refreshed"
+                app.status = f"{verb} {source.get('name', 'source')} ({source.get('engine')})"
         elif what == "releases":
             app.results = payload
             app.selected = 0
@@ -3129,8 +4061,60 @@ def run_tui(stdscr):
                 process_event(app, stdscr, event)
             continue
 
-        if key == ord('x') and not app.searching and not app.editing_setting:
+        if key == ord('x') and not app.searching and not app.editing_setting and not app.external_adding:
             cancel_active_downloads(app)
+            continue
+
+        if app.external_open:
+            if app.external_adding:
+                if key in (10, 13):
+                    value = app.external_input.strip()
+                    if not value:
+                        app.status = "Enter a manifest URL or JSON path"
+                    else:
+                        app.external_adding = False
+                        app.external_input = ""
+                        app.status = "Loading external provider manifest…"
+                        app.spawn("__external_add__", lambda v=value: fetch_external_source(v))
+                elif key == 27:
+                    app.external_adding = False
+                    app.external_input = ""
+                    app.status = "Add source cancelled"
+                elif key in (8, 127, curses.KEY_BACKSPACE):
+                    app.external_input = app.external_input[:-1]
+                elif 32 <= key <= 126:
+                    app.external_input += chr(key)
+                continue
+            sources = app.external_sources
+            if app.external_index >= len(sources):
+                app.external_index = max(0, len(sources) - 1)
+            if key in (27, ord('o')):
+                app.external_open = False
+                app.status = "External providers saved · Esc back · o settings"
+            elif key == ord('q'):
+                break
+            elif key in (curses.KEY_UP, ord('k')) and sources:
+                app.external_index = (app.external_index - 1) % len(sources)
+            elif key in (curses.KEY_DOWN, ord('j')) and sources:
+                app.external_index = (app.external_index + 1) % len(sources)
+            elif key == ord('a'):
+                app.external_adding = True
+                app.external_input = ""
+                app.status = "Type manifest URL or JSON path · Enter add · Esc cancel"
+            elif key == ord('d') and sources:
+                removed = sources.pop(app.external_index)
+                app.save()
+                app.external_index = max(0, min(app.external_index, len(sources) - 1))
+                app.status = f"Removed {removed.get('name', 'source')}"
+            elif key in (10, 13, 32) and sources:
+                src = sources[app.external_index]
+                src["enabled"] = not src.get("enabled", True)
+                app.save()
+                app.status = f"{src.get('name', 'source')}: {'enabled' if src['enabled'] else 'disabled'}"
+            elif key == ord('r') and sources:
+                src = sources[app.external_index]
+                app.status = f"Refreshing {src.get('name', 'source')}…"
+                app.spawn("__external_refresh__", lambda u=src.get("url"): fetch_external_source(u))
             continue
 
         if app.settings_open:
@@ -3208,6 +4192,12 @@ def run_tui(stdscr):
                         app.favorites = []
                         app.save()
                         app.status = "Favorites cleared"
+                    elif action == "external_providers":
+                        app.external_open = True
+                        app.external_index = 0
+                        app.external_adding = False
+                        app.external_input = ""
+                        app.status = "External providers · a add · d remove · Enter toggle · r refresh · Esc back"
                     elif action == "reset_settings":
                         reset_settings(app)
                         app.status = "Settings reset to defaults"
@@ -3227,7 +4217,8 @@ def run_tui(stdscr):
                 app.results = []
                 app.selected = 0
                 app.status = f"Searching {app.mode.upper()} sources…"
-                app.spawn("search", lambda m=app.mode, q=query: search_all(m, q))
+                ext = copy.deepcopy(app.external_sources)
+                app.spawn("search", lambda m=app.mode, q=query, e=ext: search_all(m, q, e))
             elif key == 27:
                 app.searching = False
                 app.query = ""

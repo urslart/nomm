@@ -10,6 +10,7 @@ A personal terminal media browser written in **Python** (curses TUI). It aggrega
   - **Miruro** (Anime): current page/search parser, Referer/Origin handling, candidate probing, concurrent HLS segment downloader.
   - **GoAnime** via the Go bridge (`bridge/`), optional.
   - **Stremio** (`NOMM_STREMIO_ADDON`), **M3U** (`NOMM_M3U_URL`), **Internet Archive** (open-licensed videos).
+  - **External providers** (Settings → External providers): add Stremio addon manifest URLs or nomm JSON provider manifests from GitHub/local files; manage/toggle/refresh/remove them in-app.
 - Boxed TUI with two-line result rows, details panel, scrollbar, size indicators, live download progress bar and `x` cancel.
 - Settings menu (`o`): player, stream quality, download quality, audio, subtitles, languages, resume position, downloads folder, parallel downloads, startup mode, 10-color theme, clear history/favorites, reset.
 - Separate download folders for `Anime/`, `Movies/`, `Series/`, with automatic skipping of already-downloaded files and cleanup of `.tmp`/`.part` leftovers.
@@ -25,9 +26,24 @@ A personal terminal media browser written in **Python** (curses TUI). It aggrega
 
 - Python 3.9+
 - Python packages: `requests`, `beautifulsoup4`; on Windows also `windows-curses`
-- CLI tools: `vlc` and/or `mpv`, `yt-dlp`, `ffmpeg` (plus `syncplay` optionally, and Go for GoAnime)
+- CLI tools: `vlc` and/or `mpv`, `yt-dlp`, `ffmpeg` (plus `syncplay` optionally; Go is only needed if you opt into the optional GoAnime bridge)
 
 `install.sh` (Linux / Android / macOS) and `install.ps1` (Windows) install these automatically with step-by-step progress output, per-package messages and a verification summary. On Windows, the installer checks your Python version first: `windows-curses` supports Python 3.9–3.13, so if Python 3.15 (or another unsupported version) is detected it asks for confirmation before installing a supported Python 3.12.
+
+## Optional GoAnime bridge
+
+GoAnime is the only feature that can use Go, and it is **optional**. The core app and all other providers run on Python alone (Node.js is only needed for Vega JS providers). GoAnime is skipped automatically unless a compiled `nomm-bridge` binary exists in `bridge/` or `~/.cache/nomm/`.
+
+To enable GoAnime:
+
+```bash
+# install Go manually, then:
+cd bridge && go build -o nomm-bridge .
+# or rerun the installer with:
+NOMM_WITH_GOANIME=1 ./install.sh
+```
+
+The Go bridge is never compiled automatically during normal searches or setup.
 
 ## Install
 
@@ -147,6 +163,47 @@ Examples:
 5. **Windows:** run `nomm` in Windows Terminal / PowerShell after restarting the shell.
 6. **Termux:** run `termux-setup-storage` once, then `nomm`; install `mpv` for streams requiring headers and `termux-api` for external Android player.
 
+## External providers
+
+Open `o` → **External providers** → `a` to add a source; `Enter` toggles enabled, `r` refreshes, `d` removes, `Esc` goes back.
+
+Supported source types:
+
+1. **Vega JS provider repositories** — e.g. `https://github.com/Zenda-Cross/vega-providers` (or its raw `manifest.json`). Vega manifests are top-level arrays with `value`/`version` entries and module folders `dist/<value>/*.js` (`posts.js`, `meta.js`, `stream.js`, `catalog.js`, `episodes.js`, `settings.js`).
+   - Providers are added as individual entries. A subset is enabled by default; press `Enter` on any provider to toggle it. Search/meta/stream calls run through the local Node bridge (`vega_bridge.js`) with a `cheerio` dependency; install scripts run `npm install` for you. Requires Node.js/npm.
+   - Provider modules are cached in `~/.cache/nomm/vega` for 10 minutes.
+2. **Stremio addon manifest URL** — e.g. `https://v3-cinemeta.strem.io/manifest.json` or any addon whose manifest has `resources` + `types` + `catalogs`.
+   - Search walks the addon catalogs (`/catalog/<type>/<id>/search=<query>.json`), series metadata uses `/meta/series/<id>.json` to list episodes, and streams come from `/stream/<type>/<id>.json`.
+   - `behaviorHints.proxyHeaders.request` headers (`Referer`, `Origin`, `Cookie`, `User-Agent`) are forwarded to the player/downloader.
+   - Catalog-only addons (like Cinemeta) work for search; add a stream-capable addon too if it provides the streams.
+3. **nomm JSON provider manifest** — any HTTP(S) URL or local `.json` path, e.g. `examples/internet-archive-provider.json`.
+   - Top level: `{ "name": "...", "providers": [ ... ] }`.
+   - Each provider: `id`, `name`, optional `media` (`anime`/`movies`/`series`/`all`), optional `search`, `episodes`, `stream` blocks.
+   - Each block: `url` template (`{query}` URL-encoded, `{id}`, `{parent}`), `method`, `headers`, `format` (`json` or `html`), and extraction fields:
+     - JSON: `items` (dot path), `title`, `id`/`link`, `subtitle`, optional `filter` (`path` + `equals`/`contains`/`ends_with`/`starts_with`), optional `link_template`.
+     - HTML: `item_selector` (or `items`), `title`, `id`/`link` (e.g. `attr:href` or `a@href`), `subtitle`.
+   - Stream blocks may set `referer`, `origin`, `cookie`, `user_agent` for playback/download.
+   - Sources can be added by GitHub repo URL, GitHub file URL, raw JSON URL, or local path:
+     - Repo URL (`https://github.com/owner/repo`) tries `manifest.json`, `nomm.json`, `providers.json`, `providers/index.json` on `main` then `master`.
+     - `github.com/owner/repo/blob/<branch>/<file>.json` is converted to its raw URL; `tree/<branch>/<folder>` checks manifest files inside that folder.
+     - Direct `raw.githubusercontent.com/...` JSON URLs work as-is.
+     - A JSON file may be `{ "providers": [...] }`, a single provider object `{id, name, search/stream/...}`, or a top-level array of provider objects.
+
+Example:
+
+```sh
+# inside nomm: o → External providers → a
+/workspace/examples/internet-archive-provider.json
+# or after cloning:
+~/Projects/nomm/examples/internet-archive-provider.json
+# or paste a Stremio addon manifest:
+https://v3-cinemeta.strem.io/manifest.json
+```
+
+> CloudStream extension repositories (`repo.json` + Kotlin/Java extension JARs) use a separate JVM plugin API and cannot run directly in nomm; only JSON/Stremio/Vega JS sources are supported. Ports of individual CloudStream providers would need to be implemented as nomm JSON or Vega JS providers.
+
+External providers appear alongside built-in sources in Movies / Series and Anime searches, with their own badge (e.g. `Stremio · Cinemeta`, `Archive Example · Nomm Example Providers`). Their items work with favorites/history/downloads and quality lists.
+
 ### Optional environment variables
 
 - `NOMM_STREMIO_ADDON` — Stremio add-on manifest URL to enable Stremio search/resolve.
@@ -207,7 +264,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\Videos\nomm"
 - **`nomm: command not found`** — restart the shell, or run `export PATH="$HOME/.local/bin:$PATH"` (Termux: the launcher is in `$PREFIX/bin`).
 - **No player found** — install `vlc` or `mpv`; `install.sh` does this automatically. On Termux install `mpv` and optionally `termux-api`.
 - **Windows curses error** — run `py -3 -m pip install --user -r requirements.txt` to install `windows-curses`.
-- **GoAnime missing** — install Go and run `cd bridge && go mod download` (or `go run . search ...` once).
+- **GoAnime missing** — GoAnime is optional and skipped by default. To enable it, install Go manually and run `cd bridge && go build -o nomm-bridge .` (or rerun the installer with `NOMM_WITH_GOANIME=1 ./install.sh`).
 - **Old leftover folders** — older versions wrote anime under `Series/`; the app now writes anime under `Anime/`. Leftover `.tmp`/`.part` files are cleaned on startup; completed old files are left untouched.
 
 `syncplay` is optional and only needed for the `s` key.
