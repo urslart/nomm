@@ -13,7 +13,7 @@ A personal terminal media browser written in **Python** (curses TUI). It aggrega
   - **GoAnime** via the Go bridge (`bridge/`), optional.
   - **Stremio** (`NOMM_STREMIO_ADDON`), **M3U** (`NOMM_M3U_URL`), **Internet Archive** (open-licensed videos).
 - Boxed TUI with two-line result rows, details panel, scrollbar, size indicators, live download progress bar and `x` cancel.
-- Settings menu (`o`): player, stream quality, download quality, audio, subtitles, languages, resume position, downloads folder, parallel downloads, startup mode, theme, clear history/favorites, reset.
+- Settings menu (`o`): player, stream quality, download quality, audio, subtitles, languages, resume position, downloads folder, parallel downloads, startup mode, 10-color theme, clear history/favorites, reset.
 - Separate download folders for `Anime/`, `Movies/`, `Series/`, with automatic skipping of already-downloaded files and cleanup of `.tmp`/`.part` leftovers.
 - Cross-platform: Linux (all major distros), Android/Termux, Windows, macOS.
 
@@ -29,7 +29,7 @@ A personal terminal media browser written in **Python** (curses TUI). It aggrega
 - Python packages: `requests`, `beautifulsoup4`; on Windows also `windows-curses`
 - CLI tools: `vlc` and/or `mpv`, `yt-dlp`, `ffmpeg` (plus `syncplay` optionally, and Go for GoAnime)
 
-`install.sh` (Linux / Android / macOS) and `install.ps1` (Windows) install these automatically where possible.
+`install.sh` (Linux / Android / macOS) and `install.ps1` (Windows) install these automatically with step-by-step progress output, per-package messages and a verification summary. On Windows, the installer checks your Python version first: `windows-curses` supports Python 3.9–3.13, so if Python 3.15 (or another unsupported version) is detected it asks for confirmation before installing a supported Python 3.12.
 
 ## Install
 
@@ -57,6 +57,8 @@ nomm
 On Termux, `install.sh` runs `pkg install` for `python`, `ffmpeg`, `mpv`, `yt-dlp`, `termux-api`, `golang`, calls `termux-setup-storage` when needed, installs Python packages, and links `nomm` into `$PREFIX/bin/nomm`. VLC is not packaged on Termux, so mpv / Android external player is used automatically.
 
 ### Windows
+
+> **Python version note:** `windows-curses` supports Python **3.9–3.13**. If the installer finds Python 3.15 (or any unsupported version), it will explain the issue and ask for confirmation before installing Python 3.12 automatically.
 
 PowerShell:
 
@@ -134,7 +136,7 @@ Keys:
 | `c` | Continue last watched |
 | `r` | Repeat last search |
 | `o` | Settings menu |
-| `l` / `v` / `b` / `t` | Quick toggle player / stream quality / sub-dub / theme |
+| `l` / `v` / `b` / `t` | Quick toggle player / stream quality / sub-dub / theme (cycles MovieBox-Tui themes) |
 | `Esc` | Back / close |
 | `q` | Quit |
 
@@ -167,7 +169,7 @@ Navigable with `j/k` or arrows; `Enter`/`Left`/`Right` changes values, `e` edits
 - Downloads folder (editable path)
 - Parallel downloads / range connections (1–4)
 - Startup mode (Anime / Movies / Series)
-- Theme (dark/light)
+- Theme — 10 MovieBox-Tui-style themes: Mocha, Latte, Macchiato, Frappe, Nord, TokyoNight, Dracula, Gruvbox, RosePine, HighContrast (`t` cycles them)
 - Clear watch history / Clear favorites / Reset settings
 
 Settings and state are saved to `~/.local/share/nomm/state.json` (on Windows `%APPDATA%\nomm\state.json`).
@@ -208,3 +210,8 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\Videos\nomm"
 - **Old leftover folders** — older versions wrote anime under `Series/`; the app now writes anime under `Anime/`. Leftover `.tmp`/`.part` files are cleaned on startup; completed old files are left untouched.
 
 `syncplay` is optional and only needed for the `s` key.
+
+
+## License
+
+MIT — see [LICENSE](LICENSE).

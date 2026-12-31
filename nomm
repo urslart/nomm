@@ -154,6 +154,26 @@ UA_4K = UA_BROWSER
 UA_MIRURO = UA_LINUX
 HOSTS_4K = ["https://4khdhub.lol/", "https://4khdhub.fans/",
             "https://4khdhub.dad/", "https://4khdhub.one/"]
+THEME_NAMES = [
+    "Mocha", "Latte", "Macchiato", "Frappe", "Nord",
+    "TokyoNight", "Dracula", "Gruvbox", "RosePine", "HighContrast",
+]
+
+# Colors adapted from MovieBox-Tui's theme palettes (src/tui/theme.rs).
+# roles: primary (headings/borders focus), status (warnings/provider), border (dim/borders), success (size/progress)
+THEME_PALETTES = {
+    "Mocha":       {"primary": (148, 226, 213), "status": (245, 169, 127), "border": (127, 132, 156), "success": (166, 218, 149)},
+    "Latte":       {"primary": (20, 110, 118),  "status": (168, 66, 0),    "border": (92, 95, 119),  "success": (42, 120, 28)},
+    "Macchiato":   {"primary": (139, 213, 202), "status": (245, 169, 127), "border": (128, 135, 162), "success": (166, 218, 149)},
+    "Frappe":      {"primary": (129, 200, 190), "status": (239, 159, 118), "border": (131, 139, 167), "success": (166, 209, 137)},
+    "Nord":        {"primary": (143, 188, 187), "status": (208, 135, 112), "border": (114, 126, 151), "success": (163, 190, 140)},
+    "TokyoNight":  {"primary": (115, 218, 202), "status": (255, 158, 100), "border": (106, 115, 157), "success": (158, 206, 106)},
+    "Dracula":     {"primary": (139, 233, 253), "status": (255, 184, 108), "border": (158, 164, 186), "success": (80, 250, 123)},
+    "Gruvbox":     {"primary": (142, 192, 124), "status": (250, 189, 47),  "border": (146, 131, 116), "success": (184, 187, 38)},
+    "RosePine":    {"primary": (156, 207, 216), "status": (246, 193, 119), "border": (144, 140, 170), "success": (156, 207, 216)},
+    "HighContrast": {"primary": (0, 255, 255),  "status": (255, 255, 0),   "border": (170, 170, 170), "success": (85, 255, 85)},
+}
+
 _PAGE_CACHE = {}
 _MIRROR_CACHE = {}
 
@@ -1440,7 +1460,7 @@ def resolve_for(show, episode, quality, mode):
 # ---------------------------------------------------------------------------
 DEFAULT_STATE = {
     "favorites": [], "history": [], "last_watch": None, "recent_queries": [],
-    "light_theme": False, "quality": 0, "dubbed": False, "player": "vlc",
+    "theme": "Mocha", "quality": 0, "dubbed": False, "player": "vlc",
     "download_dir": str(DOWNLOAD_DIR), "download_quality": 0,
     "parallel_downloads": 3, "audio_languages": "en,pt-BR,pt",
     "subtitles": True, "remember_position": True, "startup_mode": "Anime",
@@ -1482,6 +1502,8 @@ def load_state():
         state["audio_languages"] = "en,pt-BR,pt"
     if state.get("startup_mode") not in ("Anime", "Movies / Series"):
         state["startup_mode"] = "Anime"
+    if state.get("theme") not in THEME_NAMES:
+        state["theme"] = "Latte" if state.get("light_theme") else "Mocha"
     state["subtitles"] = bool(state.get("subtitles", True))
     state["remember_position"] = bool(state.get("remember_position", True))
     return state
@@ -2526,7 +2548,8 @@ class App:
         self.history = saved.get("history") or []
         self.last_watch = saved.get("last_watch")
         self.saved_view = False
-        self.light_theme = bool(saved.get("light_theme"))
+        self.theme = saved.get("theme", "Mocha")
+        self.light_theme = self.theme == "Latte"
         self.quality = int(saved.get("quality", 0))
         self.dubbed = bool(saved.get("dubbed"))
         self.player = saved.get("player", "vlc")
@@ -2553,7 +2576,7 @@ class App:
         state.update({
             "favorites": self.favorites, "history": self.history,
             "last_watch": self.last_watch, "recent_queries": self.recent_queries,
-            "light_theme": self.light_theme, "quality": self.quality,
+            "theme": self.theme, "light_theme": self.theme == "Latte", "quality": self.quality,
             "dubbed": self.dubbed, "player": self.player,
             "download_dir": self.download_dir, "download_quality": self.download_quality,
             "parallel_downloads": self.parallel_downloads,
@@ -2633,7 +2656,7 @@ def settings_rows(app):
         {"key": "download_dir", "label": "Downloads folder", "value": str(app.download_path()), "kind": "text", "hint": "where d / a save"},
         {"key": "parallel_downloads", "label": "Parallel downloads", "value": str(app.parallel_downloads), "kind": "cycle", "hint": "1-4 connections"},
         {"key": "startup_mode", "label": "Startup mode", "value": app.startup_mode, "kind": "cycle", "hint": "mode on launch"},
-        {"key": "light_theme", "label": "Theme", "value": "Light" if app.light_theme else "Dark", "kind": "cycle", "hint": "t toggles"},
+        {"key": "theme", "label": "Theme", "value": app.theme, "kind": "cycle", "hint": "t cycles themes"},
         {"key": "clear_history", "label": "Clear watch history", "value": f"{len(app.history)} entries", "kind": "action", "hint": "Enter clears"},
         {"key": "clear_favorites", "label": "Clear favorites", "value": f"{len(app.favorites)} entries", "kind": "action", "hint": "Enter clears"},
         {"key": "reset_settings", "label": "Reset settings", "value": "defaults", "kind": "action", "hint": "Enter resets"},
@@ -2659,8 +2682,10 @@ def cycle_setting(app, key, direction=1):
         modes = ["Anime", "Movies / Series"]
         idx = modes.index(app.startup_mode) if app.startup_mode in modes else 0
         app.startup_mode = modes[(idx + direction) % len(modes)]
-    elif key == "light_theme":
-        app.light_theme = not app.light_theme
+    elif key == "theme":
+        idx = THEME_NAMES.index(app.theme) if app.theme in THEME_NAMES else 0
+        app.theme = THEME_NAMES[(idx + direction) % len(THEME_NAMES)]
+        app.light_theme = app.theme == "Latte"
     app.save()
 
 
@@ -2675,6 +2700,7 @@ def reset_settings(app):
     app.download_dir = str(DOWNLOAD_DIR)
     app.parallel_downloads = 3
     app.startup_mode = "Anime"
+    app.theme = "Mocha"
     app.light_theme = False
     app.save()
 
@@ -2705,6 +2731,51 @@ def draw_box(stdscr, y, x, hgt, wid, title="", accent=0, title_attr=0):
         safe_addstr(stdscr, y, x + 2, label, title_attr or accent, wid - 4)
 
 
+def _rgb_to_curses(r, g, b):
+    try:
+        total = curses.COLORS
+    except Exception:
+        total = 8
+    if total >= 256:
+        def level(v):
+            if v < 48:
+                return 0
+            if v < 115:
+                return 1
+            return min(5, (v - 35) // 40)
+        if abs(r - g) < 12 and abs(g - b) < 12:
+            avg = (r + g + b) // 3
+            if avg < 8:
+                return 16
+            if avg > 238:
+                return 231
+            return max(232, min(255, int(round((avg - 8) / 10)) + 232))
+        return 16 + 36 * level(r) + 6 * level(g) + level(b)
+    basic = [
+        (0, 0, 0), (128, 0, 0), (0, 128, 0), (128, 128, 0),
+        (0, 0, 128), (128, 0, 128), (0, 128, 128), (192, 192, 192),
+    ]
+    if total >= 16:
+        basic += [
+            (128, 128, 128), (255, 0, 0), (0, 255, 0), (255, 255, 0),
+            (0, 0, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+        ]
+    best = min(range(len(basic)), key=lambda i: (r - basic[i][0]) ** 2 + (g - basic[i][1]) ** 2 + (b - basic[i][2]) ** 2)
+    return best
+
+
+def apply_theme(app):
+    palette = THEME_PALETTES.get(app.theme, THEME_PALETTES["Mocha"])
+    try:
+        for pair_id, role in enumerate(("primary", "status", "border", "success"), 1):
+            r, g, b = palette[role]
+            idx = _rgb_to_curses(r, g, b)
+            curses.init_pair(pair_id, idx, -1)
+    except Exception:
+        pass
+    app._applied_theme = app.theme
+
+
 def draw(stdscr, app):
     stdscr.erase()
     h, w = stdscr.getmaxyx()
@@ -2713,21 +2784,8 @@ def draw(stdscr, app):
         stdscr.refresh()
         return
     total_w = w - 1
-    if app._applied_theme != app.light_theme:
-        try:
-            if app.light_theme:
-                curses.init_pair(1, curses.COLOR_BLUE, -1)
-                curses.init_pair(2, curses.COLOR_RED, -1)
-                curses.init_pair(3, curses.COLOR_MAGENTA, -1)
-                curses.init_pair(4, curses.COLOR_GREEN, -1)
-            else:
-                curses.init_pair(1, curses.COLOR_CYAN, -1)
-                curses.init_pair(2, curses.COLOR_YELLOW, -1)
-                curses.init_pair(3, curses.COLOR_BLUE, -1)
-                curses.init_pair(4, curses.COLOR_GREEN, -1)
-        except Exception:
-            pass
-        app._applied_theme = app.light_theme
+    if app._applied_theme != app.theme:
+        apply_theme(app)
     c_cyan = curses.color_pair(1)
     c_yellow = curses.color_pair(2)
     c_blue = curses.color_pair(3)
@@ -2745,7 +2803,7 @@ def draw(stdscr, app):
     safe_addstr(stdscr, 1, 2, " NOMM ", curses.A_REVERSE | c_cyan | curses.A_BOLD)
     safe_addstr(stdscr, 1, 8, f" {app.mode.upper()} ", c_yellow | curses.A_BOLD)
     search_x = 10 + len(app.mode) + 2
-    settings_summary = f"{'VLC' if app.player == 'vlc' else 'mpv'} · {app.quality_str()} · {'dub' if app.dubbed else 'sub'} · {'light' if app.light_theme else 'dark'}"
+    settings_summary = f"{'VLC' if app.player == 'vlc' else 'mpv'} · {app.quality_str()} · {'dub' if app.dubbed else 'sub'} · {app.theme}"
     show_summary = len(settings_summary) + search_x + 30 < total_w
     search_avail = total_w - search_x - (len(settings_summary) + 4 if show_summary else 1)
     safe_addstr(stdscr, 1, search_x, search_label,
@@ -3108,7 +3166,7 @@ def run_tui(stdscr):
             elif key in (curses.KEY_DOWN, ord('j')):
                 app.settings_index = (app.settings_index + 1) % len(rows)
             elif key in (ord('l'), ord('v'), ord('b'), ord('t')):
-                quick = {ord('l'): "player", ord('v'): "quality", ord('b'): "dubbed", ord('t'): "light_theme"}[key]
+                quick = {ord('l'): "player", ord('v'): "quality", ord('b'): "dubbed", ord('t'): "theme"}[key]
                 cycle_setting(app, quick, 1)
                 for i, row in enumerate(rows):
                     if row["key"] == quick:
@@ -3237,9 +3295,8 @@ def run_tui(stdscr):
             app.saved_view = True
             app.status = f"{len(app.results)} recent titles · Esc back"
         elif key == ord('t'):
-            app.light_theme = not app.light_theme
-            app.save()
-            app.status = f"Theme: {'light' if app.light_theme else 'dark'}"
+            cycle_setting(app, "theme", 1)
+            app.status = f"Theme: {app.theme}"
         elif key == ord('l'):
             app.player = "mpv" if app.player == "vlc" else "vlc"
             app.save()
