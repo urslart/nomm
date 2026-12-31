@@ -298,12 +298,20 @@ def parse_4k_search(base_url, html):
             break
         series = "-series-" in p.path
         kind = "Series" if series else "Movies / Series"
+        img = node.select_one("img")
+        poster = ""
+        if img:
+            src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or ""
+            if src:
+                poster = urllib.parse.urljoin(base_url, src)
         items.append({
             "title": title,
             "subtitle": f"{kind} · 4KHDHub" + (f" · {year}" if year else ""),
             "url": p.path,
             "number": None,
             "provider": "FourKHdHub",
+            "poster": poster,
+            "synopsis": "",
             "referer": None, "origin": None, "cookie": None, "user_agent": None,
         })
     return items
@@ -1041,8 +1049,21 @@ def parse_miruro_search(html):
                 break
         if not title:
             continue
+        poster = ""
+        for pattern in (r'imageUrl:"([^"]+)"', r'image:"([^"]+)"', r'poster:"([^"]+)"'):
+            m = re.search(pattern, rest)
+            if m and m.group(1) and m.group(1) != "null":
+                poster = m.group(1)
+                break
+        synopsis = ""
+        for pattern in (r'description:"([^"]{6,})"', r'synopsis:"([^"]{6,})"'):
+            m = re.search(pattern, rest)
+            if m and m.group(1) and m.group(1) != "null":
+                synopsis = m.group(1)
+                break
         items.append({"title": title, "subtitle": "Anime · Miruro", "url": ident,
                       "number": None, "provider": "Miruro",
+                      "poster": poster, "synopsis": synopsis,
                       "referer": None, "origin": None, "cookie": None, "user_agent": None})
     return items
 
@@ -1158,6 +1179,94 @@ def resolve_miruro(item, episode, mode):
         except Exception as e:
             last_error = str(e)
     raise ProviderError(f"Miruro streams failed for this episode ({last_error})")
+
+
+_ANIME_META_CACHE = {}
+
+
+def _anilist_meta(title):
+    query = """
+    query ($search: String) {
+      Page(perPage: 1) {
+        media(search: $search, type: ANIME) {
+          title { romaji english }
+          coverImage { extraLarge large medium }
+          description(asHtml: false)
+        }
+      }
+    }
+    """
+    try:
+        r = session().post("https://graphql.anilist.co",
+                           json={"query": query, "variables": {"search": title}},
+                           timeout=10)
+        if not r.ok:
+            return "", ""
+        media = (((r.json() or {}).get("data") or {}).get("Page") or {}).get("media") or []
+        if not media:
+            return "", ""
+        m = media[0] or {}
+        cover = ((m.get("coverImage") or {}).get("extraLarge") or
+                 (m.get("coverImage") or {}).get("large") or
+                 (m.get("coverImage") or {}).get("medium") or "")
+        desc = collapse(str(m.get("description") or ""))
+        return cover, desc
+    except Exception:
+        return "", ""
+
+
+def _mal_meta(title):
+    try:
+        r = session().get("https://api.jikan.moe/v4/anime",
+                          params={"q": title, "limit": 1}, timeout=10)
+        if not r.ok:
+            return "", ""
+        data = (r.json() or {}).get("data") or []
+        if not data:
+            return "", ""
+        m = data[0] or {}
+        images = m.get("images") or {}
+        jpg = images.get("jpg") or images.get("webp") or {}
+        cover = jpg.get("large_image_url") or jpg.get("image_url") or ""
+        synopsis = collapse(str(m.get("synopsis") or ""))
+        return cover, synopsis
+    except Exception:
+        return "", ""
+
+
+def anime_meta_lookup(title):
+    key = str(title or "").strip().lower()
+    if not key:
+        return "", ""
+    cached = _ANIME_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cover, synopsis = _anilist_meta(str(title))
+    if not cover:
+        cover, synopsis = _mal_meta(str(title))
+    _ANIME_META_CACHE[key] = (cover, synopsis)
+    return cover, synopsis
+
+
+def enrich_anime_posters(items):
+    if not items:
+        return
+    missing = [it for it in items if isinstance(it, dict) and not it.get("poster")]
+    if not missing:
+        return
+
+    def one(item):
+        try:
+            cover, synopsis = anime_meta_lookup(item.get("title", ""))
+            if cover and not item.get("poster"):
+                item["poster"] = cover
+            if synopsis and not item.get("synopsis"):
+                item["synopsis"] = synopsis
+        except Exception:
+            pass
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(missing))) as pool:
+        list(pool.map(one, missing))
 
 
 # ---------------------------------------------------------------------------
@@ -1614,7 +1723,112 @@ def search_all(mode, query, external_sources=None, provider_prefs=None):
             continue
         seen.add(key)
         unique.append(item)
+    if mode == "Anime":
+        enrich_anime_posters(unique)
     return unique
+
+
+def search_provider_keys(mode, external_sources, provider_prefs):
+    rows = provider_manager_entries(provider_prefs, mode, external_sources)
+    keys = []
+    for row in rows:
+        if not row["enabled"] or row.get("source_off"):
+            continue
+        if row["key"] == "GoAnime" and not goanime_bridge_available():
+            continue
+        keys.append(row["key"])
+    return keys
+
+
+def search_single_provider(mode, query, provider_key, external_sources, provider_prefs):
+    if provider_key == "Miruro":
+        return search_miruro(query)
+    if provider_key == "4KHDHub":
+        return search_4khdhub(query)
+    if provider_key == "Stremio":
+        return search_stremio(query)
+    if provider_key == "M3U":
+        return search_m3u(query)
+    if provider_key == "Internet Archive":
+        return search_archive(query)
+    if provider_key == "GoAnime":
+        return search_goanime(query, mode)
+    results = []
+    for source in external_sources or []:
+        if not isinstance(source, dict) or not source.get("enabled", True):
+            continue
+        engine = source.get("engine")
+        if engine == "stremio":
+            if external_provider_key(source) == provider_key:
+                results.extend(stremio_search(source, mode, query))
+        elif engine == "vega":
+            if external_provider_key(source) == provider_key:
+                results.extend(search_vega_provider(source, mode, query))
+        elif engine == "nomm":
+            for provider in source.get("providers") or []:
+                if isinstance(provider, dict) and external_provider_key(source, provider) == provider_key:
+                    results.extend(search_generic_provider(source, provider, mode, query))
+    seen = set()
+    out = []
+    for item in results:
+        key = (item.get("url"), item.get("provider"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    out.sort(key=lambda item: item.get("title", "").lower())
+    if mode == "Anime":
+        enrich_anime_posters(out)
+    return out
+
+
+def home_provider_keys(app):
+    return search_provider_keys(app.mode, app.external_sources, app.provider_prefs)
+
+
+def current_home_provider(app):
+    keys = home_provider_keys(app)
+    if not keys:
+        return None, [], 0
+    if app.home_provider not in keys:
+        app.home_provider = keys[0]
+    idx = keys.index(app.home_provider)
+    return app.home_provider, keys, idx
+
+
+def start_search(app, query):
+    query = str(query or "").strip()
+    if not query:
+        app.status = "Enter a search query first"
+        return False
+    app.add_recent(query)
+    app.episode_mode = False
+    app.saved_view = False
+    app.selected_title = None
+    app.results_cache = []
+    app.results_cache_index = 0
+    app.results_cache_saved = False
+    app.results = []
+    app.selected = 0
+    mode = app.mode
+    ext = copy.deepcopy(app.external_sources)
+    prefs = copy.deepcopy(app.provider_prefs)
+    if app.search_all_providers:
+        app.last_search = {"mode": mode, "query": query, "scope": "all", "provider": None}
+        app.status = f"Searching all {mode.upper()} providers…"
+        app.spawn("search", lambda m=mode, q=query, e=ext, p=prefs: search_all(m, q, e, p))
+        return True
+    keys = search_provider_keys(mode, app.external_sources, app.provider_prefs)
+    if not keys:
+        app.status = "No enabled providers for this mode"
+        return False
+    key = app.home_provider if app.home_provider in keys else keys[0]
+    app.home_provider = key
+    app.last_search = {"mode": mode, "query": query, "scope": "focused", "provider": key}
+    app.status = f"Searching {key}…"
+    app.spawn("search", lambda m=mode, q=query, k=key, e=ext, p=prefs:
+              search_single_provider(m, q, k, e, p))
+    return True
 
 
 def episodes_for(item):
@@ -1760,10 +1974,16 @@ def _generic_items(response, config):
                 continue
             sub_spec = config.get("subtitle")
             sub_val = _json_path(row, sub_spec) if sub_spec else ""
+            img_spec = config.get("image") or config.get("poster") or "image"
+            poster = collapse(str(_json_path(row, img_spec) or ""))
+            desc_spec = config.get("synopsis") or config.get("description") or "description"
+            synopsis = collapse(str(_json_path(row, desc_spec) or ""))
             items.append({
                 "id": str(ident_val),
                 "title": collapse(str(title_val or ident_val)),
                 "subtitle": collapse(str(sub_val or "")),
+                "poster": poster,
+                "synopsis": synopsis,
             })
     else:
         soup = BeautifulSoup(response.text, "html.parser")
@@ -1774,10 +1994,14 @@ def _generic_items(response, config):
             if not ident:
                 continue
             subtitle = _html_pick(node, config.get("subtitle", ""))
+            poster = _html_pick(node, config.get("image") or config.get("poster", "img")) if (config.get("image") or config.get("poster")) else ""
+            synopsis = _html_pick(node, config.get("synopsis") or config.get("description", "")) if (config.get("synopsis") or config.get("description")) else ""
             items.append({
                 "id": ident,
                 "title": title or ident,
                 "subtitle": subtitle,
+                "poster": poster,
+                "synopsis": synopsis,
             })
     return items
 
@@ -2097,6 +2321,8 @@ def stremio_search(source, mode, query):
                 "external_source": source.get("url", ""),
                 "external_type": typ,
                 "external_id": mid,
+                "poster": meta.get("poster") or meta.get("background") or "",
+                "synopsis": collapse(str(meta.get("description") or "")),
                 "referer": None, "origin": None, "cookie": None, "user_agent": None,
             })
     return items
@@ -2166,6 +2392,8 @@ def search_generic_provider(source, provider, mode, query):
             "external_provider_id": provider.get("id"),
             "external_config": copy.deepcopy(provider),
             "external_id": row["id"],
+            "poster": row.get("poster", ""),
+            "synopsis": row.get("synopsis", ""),
             "referer": None, "origin": None, "cookie": None, "user_agent": None,
         })
     return items
@@ -2390,6 +2618,8 @@ def search_vega_provider(source, mode, query):
             "external_link": str(link),
             "external_type": str(media_type),
             "external_post": copy.deepcopy(post),
+            "poster": post.get("image") or post.get("poster") or post.get("cover") or "",
+            "synopsis": collapse(str(post.get("description") or post.get("synopsis") or post.get("plot") or "")),
             "referer": None, "origin": None, "cookie": None, "user_agent": None,
         })
     return items
@@ -3777,6 +4007,12 @@ class App:
         self.provider_open = False
         self.provider_mode = "Anime"
         self.provider_index = 0
+        self.home_provider = None
+        self.search_all_providers = False
+        self.last_search = None
+        self.hit_regions = []
+        self.home_shelf = []
+        self.grid_cols = 1
         self.external_open = False
         self.external_index = 0
         self.external_adding = False
@@ -3822,6 +4058,9 @@ class App:
         self.pending_episode = None
         self.saved_view = False
         self.selected_title = None
+        self.home_provider = None
+        self.results_cache = []
+        self.last_search = None
         self.status = f"Mode: {self.mode.upper()}"
 
     def quality_str(self):
@@ -4091,8 +4330,124 @@ def compose_footer(app, active_jobs, total_w, max_lines, c_green, c_yellow, c_cy
     return selected[:max(1, max_lines)]
 
 
+def record_hit(app, y0, x0, y1, x1, kind, index=None):
+    if not hasattr(app, "hit_regions"):
+        app.hit_regions = []
+    app.hit_regions.append((y0, x0, y1, x1, kind, index))
+
+
+def draw_media_grid(stdscr, app, items, selected, x0, y0, w, h,
+                    c_blue, c_cyan, c_green, c_yellow, hit_kind="result",
+                    selectable=True):
+    if not items or w < 10 or h < 5:
+        return
+    cols = max(1, w // 24) if w >= 44 else max(1, w // 16)
+    gap = 1
+    cw = max(12, min(28, (w - gap * (cols - 1)) // cols))
+    cols = max(1, (w + gap) // (cw + gap))
+    if selectable:
+        app.grid_cols = cols
+    card_h = 5
+    visible_rows = max(1, h // card_h)
+    sel = selected if isinstance(selected, int) else 0
+    sel_row = sel // cols
+    start_row = max(0, sel_row - visible_rows + 1) if selectable else 0
+    for row in range(visible_rows):
+        for col in range(cols):
+            idx = (start_row + row) * cols + col
+            if idx >= len(items):
+                break
+            item = items[idx]
+            cx = x0 + col * (cw + gap)
+            cy = y0 + row * card_h
+            if cx + cw > x0 + w or cy + card_h > y0 + h:
+                continue
+            is_sel = selectable and idx == selected
+            title = collapse(item.get("title") or "Untitled")
+            subtitle = collapse(item.get("subtitle") or "")
+            words = title.split()
+            initials = "".join(word[0] for word in words[:2]).upper() if words else "?"
+            inner = max(1, cw - 2)
+            top = "╭" + "─" * inner + "╮"
+            mid = "│" + initials.center(inner)[:inner] + "│"
+            bot = "╰" + "─" * inner + "╯"
+            title_line = (" " + title).ljust(cw)[:cw]
+            meta_line = (" " + subtitle).ljust(cw)[:cw]
+            if is_sel:
+                border_attr = curses.A_REVERSE | curses.A_BOLD | c_yellow
+                poster_attr = curses.A_REVERSE | curses.A_BOLD | c_yellow
+                title_attr = curses.A_REVERSE | curses.A_BOLD
+                meta_attr = curses.A_REVERSE | c_blue
+            else:
+                border_attr = c_blue
+                poster_attr = c_green | curses.A_BOLD
+                title_attr = 0
+                meta_attr = c_blue
+            safe_addstr(stdscr, cy, cx, top.ljust(cw)[:cw], border_attr, cw)
+            safe_addstr(stdscr, cy + 1, cx, mid.ljust(cw)[:cw], poster_attr, cw)
+            safe_addstr(stdscr, cy + 2, cx, bot.ljust(cw)[:cw], border_attr, cw)
+            safe_addstr(stdscr, cy + 3, cx, title_line, title_attr, cw)
+            safe_addstr(stdscr, cy + 4, cx, meta_line, meta_attr, cw)
+            if hit_kind and (selectable or hit_kind != "result"):
+                record_hit(app, cy, cx, cy + card_h - 1, cx + cw - 1, hit_kind, idx)
+
+
+def draw_home_content(stdscr, app, x, y, w, h, c_blue, c_cyan, c_green, c_yellow):
+    provider, keys, idx = current_home_provider(app)
+    scope = "ALL enabled providers" if app.search_all_providers else "focused provider"
+    hero_y = y
+    safe_addstr(stdscr, hero_y, x, "  NOMM  ", curses.A_REVERSE | c_cyan | curses.A_BOLD, w)
+    safe_addstr(stdscr, hero_y, x + 9, f" {app.mode.upper()} ", c_yellow | curses.A_BOLD, max(1, w - 9))
+    hero_y += 1
+    if provider:
+        line = f"Provider: {provider}   ({idx + 1}/{len(keys)})"
+    else:
+        line = "Provider: none enabled"
+    safe_addstr(stdscr, hero_y, x, line, c_cyan | curses.A_BOLD, w)
+    hero_y += 1
+    safe_addstr(stdscr, hero_y, x,
+                f"Search scope: {scope}  ·  Ctrl+P next provider  ·  Ctrl+A all/focused",
+                c_blue, w)
+    hero_y += 1
+    safe_addstr(stdscr, hero_y, x,
+                "Press / to search  ·  F favorites  ·  h history  ·  c continue  ·  o settings  ·  q quit",
+                c_blue, w)
+    hero_y += 2
+    shelf = []
+    if app.last_watch and isinstance(app.last_watch, dict):
+        show = app.last_watch.get("title")
+        if isinstance(show, dict):
+            shelf.append(show)
+    for fav in app.favorites or []:
+        if isinstance(fav, dict):
+            shelf.append(fav)
+    for hist in app.history or []:
+        if isinstance(hist, dict):
+            shelf.append(hist)
+    dedup = []
+    seen = set()
+    for item in shelf:
+        key = (item.get("url"), item.get("provider"))
+        if key in seen:
+            continue
+        seen.add(key)
+        dedup.append(item)
+    app.home_shelf = copy.deepcopy(dedup[:24])
+    if not dedup:
+        msg = "No recent media yet. Search for something to fill your home screen."
+        safe_addstr(stdscr, hero_y, x, msg, c_blue, w)
+        return
+    safe_addstr(stdscr, hero_y, x, "Continue / Favorites", c_cyan | curses.A_BOLD, w)
+    hero_y += 1
+    remaining = max(0, (y + h) - hero_y)
+    draw_media_grid(stdscr, app, dedup[:24], None, x, hero_y, w, remaining,
+                    c_blue, c_cyan, c_green, c_yellow, hit_kind="home_card",
+                    selectable=False)
+
+
 def draw(stdscr, app):
     stdscr.erase()
+    app.hit_regions = []
     h, w = stdscr.getmaxyx()
     if h < 10 or w < 44:
         safe_addstr(stdscr, 0, 0, "nomm: terminal too small (need at least 44x10)", 0)
@@ -4167,6 +4522,8 @@ def draw(stdscr, app):
             line = line.ljust(iw)[:iw]
             attr = curses.A_REVERSE | curses.A_BOLD if selected else (c_cyan if row["enabled"] else c_blue)
             safe_addstr(stdscr, iy + 1 + row_offset, ix, line, attr, iw)
+            record_hit(app, iy + 1 + row_offset, ix, iy + 1 + row_offset, ix + iw - 1,
+                       "provider", idx)
     elif app.external_open:
         draw_box(stdscr, main_y, 0, main_h, total_w, title="External Providers", accent=c_blue,
                  title_attr=c_cyan | curses.A_BOLD)
@@ -4216,6 +4573,7 @@ def draw(stdscr, app):
                 safe_addstr(stdscr, row_y, ix, line1.ljust(iw)[:iw], attr, iw)
                 safe_addstr(stdscr, row_y + 1, ix, line2.ljust(iw)[:iw],
                             curses.A_REVERSE if selected else c_blue, iw)
+                record_hit(app, row_y, ix, row_y + 1, ix + iw - 1, "external", idx)
     elif app.settings_open:
         draw_box(stdscr, main_y, 0, main_h, total_w, title="Settings", accent=c_blue,
                  title_attr=c_cyan | curses.A_BOLD)
@@ -4252,12 +4610,18 @@ def draw(stdscr, app):
             line = (line + hint).ljust(iw)[:iw]
             attr = curses.A_REVERSE | curses.A_BOLD if selected else 0
             safe_addstr(stdscr, y, ix, line, attr, iw)
+            record_hit(app, y, ix, y, ix + iw - 1, "settings", idx)
     else:
-        left_w = max(34, int(total_w * 0.58))
-        right_x = left_w + 1
-        right_w = total_w - right_x
-        if right_w < 18:
-            right_w = max(0, total_w - left_w - 1)
+        if app.results:
+            left_w = max(34, int(total_w * 0.58))
+            right_x = left_w + 1
+            right_w = total_w - right_x
+            if right_w < 18:
+                right_w = max(0, total_w - left_w - 1)
+        else:
+            left_w = total_w
+            right_x = total_w
+            right_w = 0
         if app.quality_mode:
             ep_title = app.pending_episode["title"] if app.pending_episode else ""
             show_title = app.selected_title["title"] if app.selected_title else ""
@@ -4270,12 +4634,12 @@ def draw(stdscr, app):
         elif app.results:
             left_title = "Results"
         else:
-            left_title = f"Discover · {app.mode.upper()}"
+            left_title = f"Home · {app.mode.upper()}"
         if app.results:
             left_title += f"  [{app.selected + 1}/{len(app.results)}]"
         draw_box(stdscr, main_y, 0, main_h, left_w, title=left_title, accent=c_blue,
                  title_attr=c_cyan | curses.A_BOLD)
-        if right_w >= 18:
+        if right_w >= 18 and app.results:
             draw_box(stdscr, main_y, right_x, main_h, right_w, title="Details",
                      accent=c_blue, title_attr=c_cyan | curses.A_BOLD)
 
@@ -4285,15 +4649,23 @@ def draw(stdscr, app):
         iw = left_w - 4
         ih = main_h - 2
         if not app.results:
-            msg = "No results yet. Press / and type a title to search."
             if app.episode_mode:
                 msg = "No episodes loaded. Esc goes back."
-            if app.quality_mode:
+                safe_addstr(stdscr, iy + 1, ix, msg, c_blue, iw)
+            elif app.quality_mode:
                 msg = "No quality options loaded. Esc goes back."
-            safe_addstr(stdscr, iy + 1, ix, msg, c_blue, iw)
+                safe_addstr(stdscr, iy + 1, ix, msg, c_blue, iw)
+            else:
+                draw_home_content(stdscr, app, ix, iy, iw, ih,
+                                  c_blue, c_cyan, c_green, c_yellow)
+        elif not app.episode_mode and not app.quality_mode:
+            app.selected = max(0, min(app.selected, len(app.results) - 1))
+            draw_media_grid(stdscr, app, app.results, app.selected,
+                            ix, iy, iw, ih, c_blue, c_cyan, c_green, c_yellow,
+                            hit_kind="result", selectable=True)
         else:
             app.selected = max(0, min(app.selected, len(app.results) - 1))
-            row_h = 2 if ih >= 6 else 1
+            row_h = 2 if ih >= 7 else 1
             visible = max(1, ih // row_h)
             start = 0
             if app.selected >= visible:
@@ -4315,8 +4687,7 @@ def draw(stdscr, app):
                     title_text = (prefix + item["title"]).ljust(iw)[:iw]
                     safe_addstr(stdscr, y, ix, title_text, attr, iw)
                     sub = item.get("subtitle", "")
-                    sub_prefix = "  " if not selected else "  "
-                    sub_text = (sub_prefix + sub).ljust(iw)[:iw]
+                    sub_text = ("  " + sub).ljust(iw)[:iw]
                     if selected:
                         safe_addstr(stdscr, y + 1, ix, sub_text, curses.A_REVERSE, iw)
                     else:
@@ -4324,6 +4695,8 @@ def draw(stdscr, app):
                 else:
                     line = (prefix + item["title"] + " — " + item.get("subtitle", "")).ljust(iw)[:iw]
                     safe_addstr(stdscr, y, ix, line, attr if selected else 0, iw)
+                record_hit(app, y, ix, min(y + row_h - 1, iy + ih - 1),
+                           ix + iw - 1, "result", idx)
             if len(app.results) > visible:
                 bar_x = left_w - 2
                 bar_y = iy
@@ -4371,6 +4744,10 @@ def draw(stdscr, app):
             elif item.get("subtitle"):
                 for i, ln in enumerate(wrap_text("Info      " + item["subtitle"], rw)):
                     lines.append((ln, c_blue))
+            if item.get("synopsis"):
+                lines.append(("", 0))
+                for i, ln in enumerate(wrap_text("Synopsis  " + item["synopsis"], rw)):
+                    lines.append((ln, 0 if i == 0 else c_blue))
             lines.append(("", 0))
             url = item.get("url", "")
             for ln in wrap_text(url, rw):
@@ -4517,6 +4894,14 @@ def run_tui(stdscr):
     except Exception:
         pass
     try:
+        curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        try:
+            curses.mouseinterval(0)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    try:
         curses.set_escdelay(25)
     except Exception:
         pass
@@ -4546,6 +4931,58 @@ def run_tui(stdscr):
                     break
                 process_event(app, stdscr, event)
             continue
+
+        if key == curses.KEY_MOUSE:
+            try:
+                _mid, mx, my, _mz, bstate = curses.getmouse()
+            except Exception:
+                continue
+            btn4 = getattr(curses, "BUTTON4_PRESSED", 0) | getattr(curses, "BUTTON4_CLICKED", 0)
+            btn5 = getattr(curses, "BUTTON5_PRESSED", 0) | getattr(curses, "BUTTON5_CLICKED", 0)
+            click_bits = (getattr(curses, "BUTTON1_CLICKED", 0) |
+                          getattr(curses, "BUTTON1_PRESSED", 0) |
+                          getattr(curses, "BUTTON1_RELEASED", 0))
+            btn6 = getattr(curses, "BUTTON6_PRESSED", 0) | getattr(curses, "BUTTON6_CLICKED", 0)
+            btn7 = getattr(curses, "BUTTON7_PRESSED", 0) | getattr(curses, "BUTTON7_CLICKED", 0)
+            if bstate & btn4:
+                key = curses.KEY_UP
+            elif bstate & btn5:
+                key = curses.KEY_DOWN
+            elif bstate & btn6:
+                key = curses.KEY_LEFT
+            elif bstate & btn7:
+                key = curses.KEY_RIGHT
+            elif bstate & click_bits:
+                hit = None
+                for (ry0, rx0, ry1, rx1, kind, idx) in reversed(app.hit_regions):
+                    if ry0 <= my <= ry1 and rx0 <= mx <= rx1:
+                        hit = (kind, idx)
+                        break
+                if not hit:
+                    continue
+                kind, idx = hit
+                if kind == "result":
+                    app.selected = max(0, min(int(idx), len(app.results) - 1))
+                    key = 10
+                elif kind == "home_card":
+                    if 0 <= int(idx) < len(app.home_shelf):
+                        app.results = copy.deepcopy(app.home_shelf)
+                        app.selected = int(idx)
+                        app.saved_view = True
+                        key = 10
+                elif kind == "settings":
+                    app.settings_index = int(idx)
+                    key = 10
+                elif kind == "provider":
+                    app.provider_index = int(idx)
+                    key = 10
+                elif kind == "external":
+                    app.external_index = int(idx)
+                    key = 10
+                else:
+                    continue
+            else:
+                continue
 
         if key == ord('x') and not app.searching and not app.editing_setting and not app.external_adding:
             cancel_active_downloads(app)
@@ -4765,19 +5202,7 @@ def run_tui(stdscr):
                 if not query:
                     app.status = "Enter a search query first"
                     continue
-                app.add_recent(query)
-                app.episode_mode = False
-                app.saved_view = False
-                app.selected_title = None
-                app.results_cache = []
-                app.results_cache_index = 0
-                app.results_cache_saved = False
-                app.results = []
-                app.selected = 0
-                app.status = f"Searching {app.mode.upper()} sources…"
-                ext = copy.deepcopy(app.external_sources)
-                prefs = copy.deepcopy(app.provider_prefs)
-                app.spawn("search", lambda m=app.mode, q=query, e=ext, p=prefs: search_all(m, q, e, p))
+                start_search(app, query)
             elif key == 27:
                 app.searching = False
                 app.query = ""
@@ -4789,6 +5214,28 @@ def run_tui(stdscr):
 
         if key == ord('q'):
             break
+        elif key == 16:  # Ctrl+P: cycle focused provider
+            keys = home_provider_keys(app)
+            if keys:
+                if app.home_provider not in keys:
+                    app.home_provider = keys[0]
+                else:
+                    app.home_provider = keys[(keys.index(app.home_provider) + 1) % len(keys)]
+                idx = keys.index(app.home_provider)
+                app.status = f"Focused provider: {app.home_provider} ({idx + 1}/{len(keys)})"
+                if app.query and app.results and not app.saved_view and not app.episode_mode:
+                    start_search(app, app.query)
+            else:
+                app.status = "No enabled providers for this mode"
+        elif key == 1:  # Ctrl+A: toggle all-provider / focused search
+            app.search_all_providers = not app.search_all_providers
+            if app.search_all_providers:
+                app.status = "Search scope: ALL enabled providers"
+            else:
+                provider, _, _ = current_home_provider(app)
+                app.status = f"Search scope: focused provider ({provider or 'none'})"
+            if app.query and app.results and not app.saved_view and not app.episode_mode:
+                start_search(app, app.query)
         elif key == ord('/'):
             app.searching = True
         elif key == 27:
@@ -4822,11 +5269,29 @@ def run_tui(stdscr):
                 app.searching = False
                 app.query = ""
         elif key == ord('r'):
-            if app.recent_queries:
-                app.query = app.recent_queries[0]
-                app.searching = True
+            if app.episode_mode and app.selected_title and not app.quality_mode:
+                show = copy.deepcopy(app.selected_title)
+                app.status = f"Refreshing episodes for {show.get('title', 'title')}…"
+                app.results = []
+                app.spawn("episodes", lambda s=show: episodes_for(s))
+            elif app.quality_mode and app.selected_title and app.pending_episode:
+                show = copy.deepcopy(app.selected_title)
+                ep = copy.deepcopy(app.pending_episode)
+                if show.get("provider") == "FourKHdHub":
+                    app.status = f"Refreshing qualities for {ep.get('title', 'episode')}…"
+                    app.spawn("releases", lambda s=show, e=ep: releases_for_4khdhub(s, e))
+                else:
+                    app.status = f"Refreshing {show.get('title', 'title')}…"
+                    app.spawn("episodes", lambda s=show: episodes_for(s))
+            elif app.query and app.results and not app.saved_view:
+                app.status = "Refreshing current results…"
+                start_search(app, app.query)
+            elif app.saved_view:
+                app.results = copy.deepcopy(app.favorites if False else app.results)
+                app.status = "Saved view refreshed"
             else:
-                app.status = "No recent search yet"
+                app.status = "Home refreshed"
+                app.home_provider = None
         elif key == ord('f') and not app.episode_mode:
             if app.results:
                 item = app.results[app.selected]
@@ -4883,8 +5348,14 @@ def run_tui(stdscr):
             else:
                 app.status = "Nothing to continue yet"
         elif key in (curses.KEY_UP, ord('k')) and app.results:
-            app.selected = max(0, app.selected - 1)
+            step = max(1, getattr(app, "grid_cols", 1)) if not app.episode_mode and not app.quality_mode else 1
+            app.selected = max(0, app.selected - step)
         elif key in (curses.KEY_DOWN, ord('j')) and app.results:
+            step = max(1, getattr(app, "grid_cols", 1)) if not app.episode_mode and not app.quality_mode else 1
+            app.selected = min(len(app.results) - 1, app.selected + step)
+        elif key == curses.KEY_LEFT and app.results and not app.episode_mode and not app.quality_mode:
+            app.selected = max(0, app.selected - 1)
+        elif key == curses.KEY_RIGHT and app.results and not app.episode_mode and not app.quality_mode:
             app.selected = min(len(app.results) - 1, app.selected + 1)
         elif key == 9:
             app.next_mode()

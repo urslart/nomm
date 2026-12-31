@@ -2,6 +2,8 @@
 
 A personal terminal media browser written in **Python** (curses TUI). It aggregates Anime, Movies and Series sources, keeps results bound to their provider, shows release sizes/qualities, plays with VLC/mpv, and downloads with progress bars and cancellation.
 
+See **[docs.md](docs.md)** for full documentation, external provider formats and GitHub raw hosting instructions.
+
 ## Features
 
 - Separate **Anime** and **Movies / Series** modes.

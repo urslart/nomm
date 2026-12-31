@@ -1,0 +1,31 @@
+{
+  "name": "My Local Example Providers",
+  "version": 1,
+  "providers": [
+    {
+      "id": "local-archive-example",
+      "name": "Archive Example",
+      "media": ["movies"],
+      "search": {
+        "url": "https://archive.org/advancedsearch.php?q=title%3A%28{query}%29+AND+mediatype%3Amovies&fl[]=identifier&fl[]=title&fl[]=year&rows=8&output=json",
+        "format": "json",
+        "items": "response.docs",
+        "title": "title",
+        "id": "identifier",
+        "subtitle": "year"
+      },
+      "stream": {
+        "url": "https://archive.org/metadata/{id}",
+        "format": "json",
+        "items": "files",
+        "link": "name",
+        "title": "format",
+        "filter": {
+          "path": "name",
+          "ends_with": ".mp4"
+        },
+        "link_template": "https://archive.org/download/{id}/{link}"
+      }
+    }
+  ]
+}
