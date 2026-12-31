@@ -1410,7 +1410,7 @@ def available_provider_keys(mode, external_sources):
     else:
         keys = ["4KHDHub", "Stremio", "M3U", "Internet Archive", "GoAnime"]
     for source in external_sources or []:
-        if not isinstance(source, dict) or not source.get("enabled", True):
+        if not isinstance(source, dict):
             continue
         engine = source.get("engine")
         if engine == "stremio":
@@ -1472,6 +1472,21 @@ def provider_rank(provider_prefs, mode, key):
     return rank if 1 <= rank <= 5 else 0
 
 
+def external_source_enabled_for_key(key, external_sources):
+    for source in external_sources or []:
+        if not isinstance(source, dict):
+            continue
+        engine = source.get("engine")
+        if engine in ("stremio", "vega"):
+            if external_provider_key(source) == key:
+                return bool(source.get("enabled", False))
+        elif engine == "nomm":
+            for provider in source.get("providers") or []:
+                if isinstance(provider, dict) and external_provider_key(source, provider) == key:
+                    return bool(source.get("enabled", False))
+    return True
+
+
 def provider_manager_entries(provider_prefs, mode, external_sources):
     keys = available_provider_keys(mode, external_sources)
     prefs = provider_mode_prefs(provider_prefs, mode)
@@ -1487,7 +1502,8 @@ def provider_manager_entries(provider_prefs, mode, external_sources):
                 rank = r
         except Exception:
             pass
-        rows.append({"key": key, "enabled": is_on, "rank": rank})
+        rows.append({"key": key, "enabled": is_on, "rank": rank,
+                     "source_off": not external_source_enabled_for_key(key, external_sources)})
     rows.sort(key=lambda row: (0 if row["enabled"] else 1,
                                row["rank"] if row["rank"] else 99,
                                row["key"].lower()))
@@ -1949,9 +1965,19 @@ def _apply_size(item, size_bytes):
         return
     item["size_bytes"] = size_bytes
     item["size"] = text
+    item.pop("size_error", None)
     subtitle = str(item.get("subtitle") or "")
     if text not in subtitle:
         item["subtitle"] = (subtitle + f" · {text}").strip(" ·")
+
+
+def _apply_size_error(item):
+    item["size_error"] = True
+    item["size"] = ""
+    item["size_bytes"] = 0
+    subtitle = str(item.get("subtitle") or "")
+    if "file size fetch error" not in subtitle:
+        item["subtitle"] = (subtitle + " · file size fetch error").strip(" ·")
 
 
 def _probe_items_sizes(items, stream_getter, max_workers=3, max_items=16):
@@ -1980,12 +2006,7 @@ def _probe_items_sizes(items, stream_getter, max_workers=3, max_items=16):
             if size > 0:
                 _apply_size(item, size)
             else:
-                # Last resort when a host refuses size probes: use the size text
-                # already present in the provider's release title.
-                m = SIZE_RE.search(str(item.get("title") or "") + " " + str(item.get("subtitle") or ""))
-                if m:
-                    text = f"{m.group(1)} {m.group(2).upper()}"
-                    _apply_size(item, _size_to_bytes(text))
+                _apply_size_error(item)
 
 
 def _stream_release_items(base_item, streams):
@@ -3727,6 +3748,9 @@ class App:
         self.pending_episode = None
         self.episode_list_cache = []
         self.episode_index_cache = 0
+        self.results_cache = []
+        self.results_cache_index = 0
+        self.results_cache_saved = False
         self.selected_title = None
         self.favorites = saved.get("favorites") or []
         self.history = saved.get("history") or []
@@ -4024,7 +4048,7 @@ def compose_footer(app, active_jobs, total_w, max_lines, c_green, c_yellow, c_cy
         lines.append((progress_line, c_green | curses.A_BOLD))
 
     if app.provider_open:
-        help_text = "Enter include · 1-5 priority · 0 clear · j/k move · Esc back"
+        help_text = "Enter include · u/U all off/on · 1-5 priority · 0 clear · Esc back"
     elif app.external_open:
         help_text = "a add · d remove · Enter toggle · u off all · U on all · r refresh · Esc back · q quit"
         if total_w < 76:
@@ -4124,7 +4148,7 @@ def draw(stdscr, app):
         iw = total_w - 4
         ih = main_h - 2
         safe_addstr(stdscr, iy, ix,
-                    "Enter toggle include · 1-5 set priority · 0 clear priority · j/k move · Esc back",
+                    "Enter toggle · u exclude all · U include all · 1-5 priority · 0 clear · j/k · Esc back",
                     c_blue, iw)
         visible_rows = max(1, ih - 1)
         start = 0
@@ -4138,7 +4162,8 @@ def draw(stdscr, app):
             selected = idx == app.provider_index
             mark = "x" if row["enabled"] else " "
             rank_text = f"#{row['rank']}" if row["rank"] else "--"
-            line = f"[{mark}] {rank_text:>2}  {row['key']}"
+            suffix = "  (source off)" if row.get("source_off") else ""
+            line = f"[{mark}] {rank_text:>2}  {row['key']}{suffix}"
             line = line.ljust(iw)[:iw]
             attr = curses.A_REVERSE | curses.A_BOLD if selected else (c_cyan if row["enabled"] else c_blue)
             safe_addstr(stdscr, iy + 1 + row_offset, ix, line, attr, iw)
@@ -4324,7 +4349,9 @@ def draw(stdscr, app):
             lines.append(("", 0))
             badge = "Provider  " + str(item.get("provider_label") or item["provider"]) + ("  ★ Favorite" if is_fav else "")
             lines.append((badge, c_yellow))
-            if item.get("size"):
+            if item.get("size_error"):
+                lines.append(("Size      file size fetch error", c_yellow))
+            elif item.get("size"):
                 lines.append((f"Size      {item['size']}", c_green | curses.A_BOLD))
             if item.get("sizes"):
                 sizes_text = " · ".join(item["sizes"])
@@ -4490,6 +4517,10 @@ def run_tui(stdscr):
     except Exception:
         pass
     try:
+        curses.set_escdelay(25)
+    except Exception:
+        pass
+    try:
         curses.start_color()
         curses.use_default_colors()
         curses.init_pair(1, curses.COLOR_CYAN, -1)
@@ -4499,7 +4530,7 @@ def run_tui(stdscr):
     except Exception:
         pass
     app = App()
-    stdscr.timeout(50)
+    stdscr.timeout(15)
 
     while True:
         draw(stdscr, app)
@@ -4543,6 +4574,13 @@ def run_tui(stdscr):
                 new_entries = provider_manager_entries(app.provider_prefs, app.provider_mode, app.external_sources)
                 app.provider_index = next((i for i, r in enumerate(new_entries) if r["key"] == key_name), 0)
                 app.status = f"{key_name}: {'included' if now_on else 'excluded'} for {app.provider_mode}"
+            elif key in (ord('u'), ord('U')) and entries:
+                include = key == ord('U')
+                prefs = provider_mode_prefs(app.provider_prefs, app.provider_mode)
+                for row in entries:
+                    prefs["enabled"][row["key"]] = include
+                app.save()
+                app.status = f"All {app.provider_mode} providers {'included' if include else 'excluded'}"
             elif key in (ord('1'), ord('2'), ord('3'), ord('4'), ord('5')) and entries:
                 row = entries[app.provider_index]
                 key_name = row["key"]
@@ -4731,6 +4769,9 @@ def run_tui(stdscr):
                 app.episode_mode = False
                 app.saved_view = False
                 app.selected_title = None
+                app.results_cache = []
+                app.results_cache_index = 0
+                app.results_cache_saved = False
                 app.results = []
                 app.selected = 0
                 app.status = f"Searching {app.mode.upper()} sources…"
@@ -4759,10 +4800,19 @@ def run_tui(stdscr):
                 app.status = f"{len(app.results)} episodes · Enter/p choose quality · d download · a all · Esc back"
             elif app.episode_mode:
                 app.episode_mode = False
-                if app.selected_title:
+                app.quality_mode = False
+                if app.results_cache:
+                    app.results = copy.deepcopy(app.results_cache)
+                    app.selected = min(app.results_cache_index, max(0, len(app.results) - 1))
+                    app.saved_view = app.results_cache_saved
+                elif app.selected_title:
                     app.results = [app.selected_title]
                     app.selected = 0
+                app.results_cache = []
+                app.results_cache_index = 0
+                app.results_cache_saved = False
                 app.selected_title = None
+                app.status = f"{len(app.results)} results · Enter open · / search · Tab mode · o settings · q quit"
             elif app.saved_view:
                 app.saved_view = False
                 app.results = []
@@ -4841,6 +4891,9 @@ def run_tui(stdscr):
         elif key in (10, 13):
             if not app.episode_mode:
                 if app.results:
+                    app.results_cache = copy.deepcopy(app.results)
+                    app.results_cache_index = app.selected
+                    app.results_cache_saved = app.saved_view
                     item = copy.deepcopy(app.results[app.selected])
                     app.selected_title = item
                     app.episode_mode = True
@@ -4967,6 +5020,8 @@ def run_tui(stdscr):
 
 
 def main():
+    # Make Esc respond immediately instead of waiting for an escape sequence.
+    os.environ.setdefault("ESCDELAY", "25")
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
         print("nomm — terminal media browser\n\nRun: nomm\nKeys inside: / search · Enter open · Tab mode · p play · d download · a download all · q quit")
         return 0
