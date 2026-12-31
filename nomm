@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import sys
 import threading
 import textwrap
@@ -1502,6 +1503,12 @@ def item_provider_key(item):
     return builtin_provider_key(item.get("provider"))
 
 
+def generic_provider_label(source, provider):
+    pname = str(provider.get("name") or provider.get("id") or "Provider")
+    sname = str(source.get("name") or "External")
+    return pname if pname.strip().lower() == sname.strip().lower() else f"{pname} · {sname}"
+
+
 def external_provider_key(source, provider=None):
     engine = source.get("engine")
     if engine == "stremio":
@@ -1509,17 +1516,31 @@ def external_provider_key(source, provider=None):
     if engine == "vega":
         return source.get("name") or "Vega provider"
     if engine == "nomm" and provider is not None:
-        return f"{provider.get('name') or provider.get('id')} · {source.get('name', 'External')}"
+        return generic_provider_label(source, provider)
     return source.get("name") or "External"
 
 
+def is_dramatip_source(source):
+    if not isinstance(source, dict):
+        return False
+    texts = [source.get("name"), source.get("url"), source.get("group")]
+    for provider in source.get("providers") or []:
+        if isinstance(provider, dict):
+            texts.extend([provider.get("name"), provider.get("id")])
+    return any("dramatip" in str(t or "").lower() for t in texts)
+
+
 def available_provider_keys(mode, external_sources):
-    if mode == "Anime":
+    if mode == "Vertical Drama":
+        keys = []
+    elif mode == "Anime":
         keys = ["Miruro", "GoAnime"]
     else:
         keys = ["4KHDHub", "Stremio", "M3U", "Internet Archive", "GoAnime"]
     for source in external_sources or []:
         if not isinstance(source, dict):
+            continue
+        if mode == "Vertical Drama" and not is_dramatip_source(source):
             continue
         engine = source.get("engine")
         if engine == "stremio":
@@ -1537,7 +1558,7 @@ def normalize_provider_prefs(value):
     prefs = {}
     if not isinstance(value, dict):
         return prefs
-    for mode in ("Anime", "Movies / Series"):
+    for mode in ("Anime", "Movies / Series", "Vertical Drama"):
         raw = value.get(mode)
         if not isinstance(raw, dict):
             raw = {}
@@ -1650,7 +1671,9 @@ def search_all(mode, query, external_sources=None, provider_prefs=None):
     def allowed(key):
         return key not in disabled
 
-    if mode == "Anime":
+    if mode == "Vertical Drama":
+        providers = []
+    elif mode == "Anime":
         providers = [("Miruro", lambda: search_miruro(query))] if allowed("Miruro") else []
     else:
         providers = []
@@ -1950,6 +1973,32 @@ def _generic_items(response, config):
     fmt = str(config.get("format", "json")).lower()
     items = []
     flt = config.get("filter")
+    regex_spec = config.get("regex")
+    if regex_spec:
+        patterns = regex_spec if isinstance(regex_spec, list) else [regex_spec]
+        limit = int(config.get("regex_limit") or 0)
+        title = str(config.get("label") or config.get("title_default") or "Stream")
+        count = 0
+        for pattern in patterns:
+            try:
+                found = re.finditer(pattern, response.text)
+            except Exception:
+                continue
+            for match in found:
+                value = match.group(1) if match.groups() else match.group(0)
+                if not value:
+                    continue
+                items.append({
+                    "id": str(value),
+                    "title": title,
+                    "subtitle": "",
+                    "poster": "",
+                    "synopsis": "",
+                })
+                count += 1
+                if limit and count >= limit:
+                    return items
+        return items
     if fmt == "json":
         try:
             data = response.json()
@@ -1988,8 +2037,11 @@ def _generic_items(response, config):
     else:
         soup = BeautifulSoup(response.text, "html.parser")
         selector = config.get("item_selector") or config.get("items") or "a"
+        title_spec = config.get("title", "text")
         for node in soup.select(selector):
-            title = _html_pick(node, config.get("title", "text"))
+            title = _html_pick(node, title_spec)
+            if title_spec and title_spec != "text" and not title:
+                continue
             ident = _html_pick(node, config.get("id", config.get("link", "attr:href")))
             if not ident:
                 continue
@@ -2006,15 +2058,66 @@ def _generic_items(response, config):
     return items
 
 
+def _decrypt_aes_gcm(token, key_b64, iv_len=12):
+    import base64 as _b64
+    data = _b64.b64decode(str(token))
+    key = _b64.b64decode(str(key_b64))
+    iv = data[:iv_len]
+    ct = data[iv_len:]
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        return AESGCM(key).decrypt(iv, ct, None).decode("utf-8", "replace")
+    except ImportError:
+        pass
+    except Exception as e:
+        raise ProviderError(f"decrypt failed: {e}")
+    node = find_executable("node")
+    if not node:
+        raise ProviderError("decryption needs Python cryptography or Node.js")
+    script = """const crypto=require('crypto');
+const fs=require('fs');
+const inp=JSON.parse(fs.readFileSync(0,'utf8'));
+const buf=Buffer.from(inp.data,'base64');
+const iv=buf.subarray(0,inp.iv);
+const body=buf.subarray(inp.iv);
+const tag=body.subarray(body.length-16);
+const ct=body.subarray(0,body.length-16);
+const d=crypto.createDecipheriv('aes-256-gcm',Buffer.from(inp.key,'base64'),iv);
+d.setAuthTag(tag);
+process.stdout.write(Buffer.concat([d.update(ct),d.final()]).toString('utf8'));
+"""
+    try:
+        proc = subprocess.run([node, "-e", script],
+                              input=json.dumps({"data": str(token), "key": str(key_b64), "iv": iv_len}),
+                              capture_output=True, text=True, timeout=15)
+    except Exception as e:
+        raise ProviderError(f"decrypt failed: {e}")
+    if proc.returncode != 0:
+        raise ProviderError(f"decrypt failed: {_last_line(proc.stderr or proc.stdout)}")
+    return proc.stdout
+
+
 def _generic_streams(config, values):
     response = _generic_http(config, values)
     rows = _generic_items(response, config)
     streams = []
     link_template = config.get("link_template")
+    decrypt_spec = config.get("decrypt")
     for row in rows:
         link = row["id"]
+        if decrypt_spec:
+            try:
+                algorithm = str(decrypt_spec.get("algorithm", "aes-gcm")).lower()
+                if algorithm in ("aes-gcm", "aesgcm"):
+                    link = _decrypt_aes_gcm(link, decrypt_spec.get("key", ""),
+                                            int(decrypt_spec.get("iv_bytes", 12)))
+            except Exception as e:
+                raise ProviderError(f"stream decryption failed: {e}")
         if link_template:
-            link = _template_url(link_template, {**values, "link": link, "id": values.get("id", "")})
+            clean_link = str(link).split("?", 1)[0].split("#", 1)[0]
+            base = clean_link.rsplit("/", 1)[0] if "/" in clean_link else clean_link
+            link = _template_url(link_template, {**values, "link": link,
+                                                 "id": values.get("id", ""), "base": base})
         elif link.startswith("/"):
             link = urllib.parse.urljoin(response.url, link)
         try:
@@ -2029,6 +2132,7 @@ def _generic_streams(config, values):
             "origin": config.get("origin"),
             "cookie": config.get("cookie"),
             "user_agent": config.get("user_agent"),
+            "media_decrypt": config.get("media_decrypt"),
         })
     return streams
 
@@ -2376,8 +2480,8 @@ def search_generic_provider(source, provider, mode, query):
             return []
     response = _generic_http(cfg, {"query": query})
     rows = _generic_items(response, cfg)
-    label = f"{provider.get('name') or provider.get('id')} · {source.get('name', 'External')}"
-    media_label = "Anime" if mode == "Anime" else "Movies / Series"
+    label = generic_provider_label(source, provider)
+    media_label = "Anime" if mode == "Anime" else ("Vertical Drama" if mode == "Vertical Drama" else "Movies / Series")
     items = []
     for row in rows:
         items.append({
@@ -2388,6 +2492,7 @@ def search_generic_provider(source, provider, mode, query):
             "provider": "External",
             "provider_label": label,
             "external_engine": "nomm",
+            "vertical_drama": mode == "Vertical Drama",
             "external_source": source.get("url", ""),
             "external_provider_id": provider.get("id"),
             "external_config": copy.deepcopy(provider),
@@ -2444,13 +2549,14 @@ def external_episodes(item):
             out = []
             for row in rows:
                 child = copy.deepcopy(item)
+                ep_num = episode_number_from_text(row.get("title")) or episode_number_from_text(row.get("id"))
                 child.update({
                     "title": row["title"],
                     "subtitle": row["subtitle"] or item.get("subtitle", ""),
                     "url": item.get("url", "external") + f"|ep|{row['id']}",
                     "external_id": row["id"],
                     "external_parent_id": item.get("external_id"),
-                    "number": None,
+                    "number": ep_num,
                 })
                 out.append(child)
             return out or [item]
@@ -2481,14 +2587,16 @@ def external_resolve(show, episode, quality):
         chosen = _pick_stream(streams, quality)
         return {"url": chosen["url"], "referer": chosen.get("referer"),
                 "origin": chosen.get("origin"), "cookie": chosen.get("cookie"),
-                "user_agent": chosen.get("user_agent")}
+                "user_agent": chosen.get("user_agent"),
+                "media_decrypt": chosen.get("media_decrypt")}
     if engine == "vega":
         streams = vega_fetch_streams(source_item, source_item.get("external_vega_link") or source_item.get("external_link"),
                                       source_item.get("external_type"))
         chosen = _pick_stream(streams, quality)
         return {"url": chosen["url"], "referer": chosen.get("referer"),
                 "origin": chosen.get("origin"), "cookie": chosen.get("cookie"),
-                "user_agent": chosen.get("user_agent")}
+                "user_agent": chosen.get("user_agent"),
+                "media_decrypt": chosen.get("media_decrypt")}
     if engine == "nomm":
         cfg = source_item.get("external_config") or {}
         stream_cfg = cfg.get("stream")
@@ -2503,7 +2611,8 @@ def external_resolve(show, episode, quality):
         chosen = _pick_stream(streams, quality)
         return {"url": chosen["url"], "referer": chosen.get("referer"),
                 "origin": chosen.get("origin"), "cookie": chosen.get("cookie"),
-                "user_agent": chosen.get("user_agent")}
+                "user_agent": chosen.get("user_agent"),
+                "media_decrypt": chosen.get("media_decrypt")}
     raise ProviderError("unknown external provider reference")
 
 
@@ -2860,6 +2969,8 @@ def external_search_tasks(sources, mode, query, disabled=None):
     for source in sources or []:
         if not isinstance(source, dict) or not source.get("enabled", True):
             continue
+        if mode == "Vertical Drama" and not is_dramatip_source(source):
+            continue
         engine = source.get("engine")
         if engine == "stremio":
             key = external_provider_key(source)
@@ -2895,7 +3006,8 @@ DEFAULT_STATE = {
     "subtitles": True, "remember_position": True, "startup_mode": "Anime",
     "external_sources": [],
     "provider_prefs": {"Anime": {"enabled": {}, "ranks": {}},
-                       "Movies / Series": {"enabled": {}, "ranks": {}}},
+                       "Movies / Series": {"enabled": {}, "ranks": {}},
+                       "Vertical Drama": {"enabled": {}, "ranks": {}}},
 }
 QUALITIES = ["best", "1080p", "720p", "480p", "360p"]
 DOWNLOAD_QUALITIES = ["same", "best", "1080p", "720p", "480p", "360p"]
@@ -2932,7 +3044,7 @@ def load_state():
         state["download_dir"] = str(DOWNLOAD_DIR)
     if not state.get("audio_languages"):
         state["audio_languages"] = "en,pt-BR,pt"
-    if state.get("startup_mode") not in ("Anime", "Movies / Series"):
+    if state.get("startup_mode") not in ("Anime", "Movies / Series", "Vertical Drama"):
         state["startup_mode"] = "Anime"
     if state.get("theme") not in THEME_NAMES:
         state["theme"] = "Latte" if state.get("light_theme") else "Mocha"
@@ -2988,6 +3100,18 @@ def safe_file_stem(value):
     return stem
 
 
+def episode_number_from_text(text):
+    text = str(text or "")
+    m = re.search(r"(?i)\bS(\d+)[\s._-]*E(\d+(?:\.\d+)?)\b", text)
+    if m:
+        return int(m.group(2)) if float(m.group(2)).is_integer() else float(m.group(2))
+    m = re.search(r"(?i)\b(?:episode|ep|e)[\s._-]*(\d+(?:\.\d+)?)\b", text)
+    if m:
+        val = float(m.group(1))
+        return int(val) if val.is_integer() else val
+    return None
+
+
 def resolve_download_target(root, show, episode, stream_url, provider):
     title = safe_file_stem(show.get("title") or "Unknown")
     subtitle = str(show.get("subtitle") or "")
@@ -3007,8 +3131,18 @@ def resolve_download_target(root, show, episode, stream_url, provider):
             ep_num = int(float(episode["number"]))
         except Exception:
             ep_num = 0
+    if ep_num == 0:
+        found_num = episode_number_from_text(episode.get("title")) or episode_number_from_text(episode.get("url"))
+        if found_num is not None:
+            try:
+                ep_num = int(float(found_num))
+            except Exception:
+                ep_num = 0
+    is_vertical = bool(show.get("vertical_drama")) or subtitle.lower().startswith("vertical drama")
     is_anime = provider == "Miruro" or subtitle.startswith("Anime")
-    if is_anime:
+    if is_vertical:
+        category = "Vertical Drama"
+    elif is_anime:
         category = "Anime"
     elif subtitle.lower().startswith("series") or ep_num > 0:
         category = "Series"
@@ -3034,6 +3168,10 @@ def resolve_download_target(root, show, episode, stream_url, provider):
         else:
             target_dir = Path(root) / "Anime" / title
             base_name = title + release_tag
+    elif category == "Vertical Drama":
+        target_dir = Path(root) / "Vertical Drama" / title
+        base_name = (f"{title} - E{max(ep_num, 1):02d}{release_tag}"
+                     if ep_num > 0 else title + release_tag)
     elif category == "Series":
         if season <= 0:
             season = 1
@@ -3671,8 +3809,253 @@ def download_hls_custom(stream, output, job=None, workers=3, progress_key="main"
             pass
 
 
+DRAMABOX_MASTERS = {
+    "dramaboxdb.com": b"6eba09062155dcd2",
+    "storeel.app": b"d240c6a9a2d68888",
+}
+
+
+def _dramabox_host(url):
+    try:
+        host = (urllib.parse.urlsplit(str(url)).hostname or "").lower()
+    except Exception:
+        return None
+    for domain in DRAMABOX_MASTERS:
+        if host == domain or host.endswith("." + domain):
+            return domain
+    return None
+
+
+def _is_dramabox_encrypted(stream_or_url):
+    if isinstance(stream_or_url, dict):
+        if stream_or_url.get("media_decrypt") == "dramabox":
+            return True
+        url = stream_or_url.get("url", "")
+    else:
+        url = str(stream_or_url)
+    if not _dramabox_host(url):
+        return False
+    try:
+        p = urllib.parse.urlsplit(url)
+        return p.path.lower().endswith("encrypt.mp4") or "etavirp_nuyila" in p.query
+    except Exception:
+        return False
+
+
+def _aes_ecb_block(key, block, decrypt=False):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    c = Cipher(algorithms.AES(key), modes.ECB())
+    ctx = c.decryptor() if decrypt else c.encryptor()
+    return ctx.update(block) + ctx.finalize()
+
+
+def _aes_cbc_decrypt_padded(key, data, iv):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    out = dec.update(data) + dec.finalize()
+    if out:
+        pad = out[-1]
+        if 1 <= pad <= 16 and out[-pad:] == bytes([pad]) * pad:
+            out = out[:-pad]
+    return out
+
+
+def _aes_cbc_decrypt_raw(key, data, iv):
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(data), 16):
+        block = data[i:i + 16]
+        dec = _aes_ecb_block(key, block, decrypt=True)
+        out.extend(b ^ p for b, p in zip(dec, prev))
+        prev = block
+    return bytes(out)
+
+
+def _dramabox_derive_key(private_key_uri, master):
+    import base64 as b64
+    import hashlib
+    blob = json.loads(_aes_cbc_decrypt_padded(
+        master, b64.b64decode(private_key_uri), master).decode("utf-8", "replace"))
+    client_rand = str(blob.get("ClientRand") or "")
+    server_rand = str(blob.get("ServerRand") or "")
+    plain_text = str(blob.get("PlainText") or "")
+    c = hashlib.md5(client_rand.encode()).hexdigest()[8:24].encode()
+    s = _aes_cbc_decrypt_padded(c, b64.b64decode(server_rand), c).decode("utf-8", "replace")
+    f = hashlib.md5((client_rand + s).encode()).hexdigest()[8:24].encode()
+    d = _aes_cbc_decrypt_padded(f, b64.b64decode(plain_text), c).decode("utf-8", "replace")
+    return b64.b64decode(d)
+
+
+def _dramabox_decrypt_blocks(key, data):
+    n_blocks = len(data) // 16
+    if n_blocks <= 0:
+        return b""
+    t = data[:n_blocks * 16]
+    last = t[(n_blocks - 1) * 16:n_blocks * 16]
+    pad_last = bytes(b ^ 16 for b in last)
+    extra = _aes_ecb_block(key, pad_last, decrypt=False)
+    c = t + extra
+    u = _aes_cbc_decrypt_raw(key, c, b"\x00" * 16)
+    out = bytearray(n_blocks * 16)
+    zero = b"\x00" * 16
+    for e in range(n_blocks):
+        prev = zero if e == 0 else t[(e - 1) * 16:e * 16]
+        for j in range(16):
+            out[e * 16 + j] = u[e * 16 + j] ^ prev[j]
+    return bytes(out)
+
+
+def _u32(data, pos):
+    return int.from_bytes(data[pos:pos + 4], "big")
+
+
+def _find_mp4_box(data, start, end, kind):
+    pos = start
+    while pos + 8 <= end:
+        size = _u32(data, pos)
+        typ = data[pos + 4:pos + 8]
+        if size < 8:
+            break
+        bend = min(pos + size, end)
+        if typ == kind:
+            return pos, bend, pos + 8
+        pos += size
+    return None
+
+
+def _mp4_private_key_uri(moov):
+    pos = moov.find(b"keys")
+    if pos < 4:
+        return None
+    size = _u32(moov, pos - 4)
+    if not (20 < size < 10000):
+        return None
+    a = pos - 4
+    count = _u32(moov, a + 12)
+    keys = []
+    c = a + 16
+    for _ in range(count):
+        ksize = _u32(moov, c)
+        if ksize < 8:
+            break
+        keys.append(moov[c + 8:c + ksize].decode("utf-8", "replace"))
+        c += ksize
+    s = moov.find(b"ilst", a)
+    if s < 0:
+        return None
+    u = s - 4
+    f = _u32(moov, u)
+    d = u + 8
+    mend = u + f
+    while d + 8 < mend:
+        atom_size = _u32(moov, d)
+        if atom_size < 8:
+            break
+        key_index = _u32(moov, d + 4)
+        data_size = _u32(moov, d + 8)
+        if (moov[d + 12:d + 16] == b"data" and data_size > 16 and
+                0 < key_index <= len(keys) and "PrivateKeyUri" in keys[key_index - 1]):
+            return moov[d + 24:d + 8 + data_size].decode("utf-8", "replace").strip()
+        d += atom_size
+    return None
+
+
+def _mp4_sample_ranges(data, moov_s, moov_e):
+    ranges = []
+    pos = moov_s + 8
+    while True:
+        box = _find_mp4_box(data, pos, moov_e, b"trak")
+        if not box:
+            break
+        ts, te, td = box
+        mdia = _find_mp4_box(data, td, te, b"mdia")
+        if mdia:
+            minf = _find_mp4_box(data, mdia[2], mdia[1], b"minf")
+            if minf:
+                stbl = _find_mp4_box(data, minf[2], minf[1], b"stbl")
+                if stbl:
+                    stsz = _find_mp4_box(data, stbl[2], stbl[1], b"stsz")
+                    stco = _find_mp4_box(data, stbl[2], stbl[1], b"stco")
+                    stsc = _find_mp4_box(data, stbl[2], stbl[1], b"stsc")
+                    if stsz and stco and stsc:
+                        sample_size = _u32(data, stsz[2] + 4)
+                        sample_count = _u32(data, stsz[2] + 8)
+                        sizes = []
+                        for t in range(sample_count):
+                            sizes.append(sample_size or _u32(data, stsz[2] + 12 + 4 * t))
+                        chunk_count = _u32(data, stco[2] + 4)
+                        offsets = [_u32(data, stco[2] + 8 + 4 * t) for t in range(chunk_count)]
+                        entry_count = _u32(data, stsc[2] + 4)
+                        entries = []
+                        for t in range(entry_count):
+                            entries.append((_u32(data, stsc[2] + 8 + 12 * t),
+                                            _u32(data, stsc[2] + 12 + 12 * t)))
+                        sample_idx = 0
+                        for chunk_idx, off in enumerate(offsets):
+                            per = 1
+                            for first, count2 in reversed(entries):
+                                if chunk_idx + 1 >= first:
+                                    per = count2
+                                    break
+                            cur = off
+                            for _ in range(per):
+                                if sample_idx >= len(sizes):
+                                    break
+                                ranges.append((cur, sizes[sample_idx]))
+                                cur += sizes[sample_idx]
+                                sample_idx += 1
+        pos = te
+    return ranges
+
+
+def _dramabox_decrypt_mp4(data, url):
+    host = _dramabox_host(url)
+    if not host:
+        return data
+    moov = _find_mp4_box(data, 0, len(data), b"moov")
+    if not moov:
+        return data
+    private_uri = _mp4_private_key_uri(data[moov[0]:moov[1]])
+    if not private_uri:
+        return data
+    try:
+        key = _dramabox_derive_key(private_uri, DRAMABOX_MASTERS[host])
+        ranges = _mp4_sample_ranges(data, moov[0], moov[1])
+        aligned = [(off, (size >> 4) << 4) for off, size in ranges]
+        aligned = [(off, size) for off, size in aligned if size > 0]
+        if not aligned:
+            return data
+        clear = b"".join(data[off:off + size] for off, size in aligned)
+        dec = _dramabox_decrypt_blocks(key, clear)
+        out = bytearray(data)
+        pos = 0
+        for off, size in aligned:
+            out[off:off + size] = dec[pos:pos + size]
+            pos += size
+        return bytes(out)
+    except Exception:
+        return data
+
+
+def download_dramabox_decrypted(stream, output, job=None, progress_key="main"):
+    enc_path = output.with_name(output.name + ".enc")
+    clean_stream = copy.deepcopy(stream)
+    clean_stream.pop("media_decrypt", None)
+    download_ranged(clean_stream, enc_path, job=job, workers=1, progress_key=progress_key)
+    data = enc_path.read_bytes()
+    dec = _dramabox_decrypt_mp4(data, stream.get("url", ""))
+    output.write_bytes(dec)
+    try:
+        enc_path.unlink()
+    except Exception:
+        pass
+
+
 def download_media(stream, output, provider=None, anime=False, job=None, workers=1, progress_key="main", quality="best"):
     output.parent.mkdir(parents=True, exist_ok=True)
+    if _is_dramabox_encrypted(stream):
+        download_dramabox_decrypted(stream, output, job=job, progress_key=progress_key)
+        return
     temp_parent = output.parent / ".tmp"
     temp_parent.mkdir(parents=True, exist_ok=True)
     temp = temp_parent / f"{output.stem}-{os.getpid()}-{threading.get_ident()}-{int(time.time() * 1000)}"
@@ -3822,7 +4205,61 @@ def _android_open_command(url):
     return None, None
 
 
+def merge_media_files(files, output):
+    files = [Path(p) for p in files if Path(p).is_file() and Path(p).stat().st_size > 0]
+    if not files:
+        raise ProviderError("no downloaded episodes to merge")
+    ffmpeg = find_executable("ffmpeg")
+    if not ffmpeg:
+        raise ProviderError("ffmpeg is required to merge episodes")
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    list_file = output.parent / ("." + output.name + ".concat.txt")
+    lines = []
+    for path in files:
+        escaped = str(path.resolve()).replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    list_file.write_text("\n".join(lines) + "\n")
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+             "-f", "concat", "-safe", "0", "-i", str(list_file),
+             "-c", "copy", "-movflags", "+faststart", str(output)],
+            capture_output=True, text=True, timeout=900)
+    except Exception as e:
+        raise ProviderError(f"ffmpeg merge failed: {e}")
+    finally:
+        try:
+            list_file.unlink()
+        except Exception:
+            pass
+    if proc.returncode != 0 or not output.exists() or output.stat().st_size <= 0:
+        raise ProviderError("ffmpeg merge failed: " + _last_line(proc.stderr or proc.stdout))
+
+
 def play_stream(stdscr, app, stream, provider):
+    if _is_dramabox_encrypted(stream):
+        app.status = "Decrypting DramaBox stream…"
+        try:
+            pdir = Path.home() / ".cache" / "nomm" / "playback"
+            pdir.mkdir(parents=True, exist_ok=True)
+            for old in pdir.glob("*.mp4"):
+                try:
+                    if time.time() - old.stat().st_mtime > 3600:
+                        old.unlink()
+                except Exception:
+                    pass
+            temp_play = pdir / f"play-{os.getpid()}-{int(time.time() * 1000)}.mp4"
+            download_dramabox_decrypted(stream, temp_play)
+            stream = copy.deepcopy(stream)
+            stream["url"] = str(temp_play)
+            stream["media_decrypt"] = None
+            stream["referer"] = None
+            stream["origin"] = None
+            stream["cookie"] = None
+        except Exception as e:
+            app.status = f"Could not decrypt stream: {e}"
+            return
     needs_mpv = bool(stream.get("origin") or stream.get("cookie") or provider == "FourKHdHub")
     use_mpv = app.player == "mpv" or needs_mpv
     auto_mpv = app.player == "vlc" and needs_mpv
@@ -4050,7 +4487,9 @@ class App:
         self.save()
 
     def next_mode(self):
-        self.mode = "Movies / Series" if self.mode == "Anime" else "Anime"
+        modes = ["Anime", "Movies / Series", "Vertical Drama"]
+        idx = modes.index(self.mode) if self.mode in modes else 0
+        self.mode = modes[(idx + 1) % len(modes)]
         self.results = []
         self.selected = 0
         self.episode_mode = False
@@ -4128,6 +4567,7 @@ def settings_rows(app):
         {"key": "clear_favorites", "label": "Clear favorites", "value": f"{len(app.favorites)} entries", "kind": "action", "hint": "Enter clears"},
         {"key": "providers_anime", "label": "Anime providers", "value": provider_filter_summary(app, "Anime"), "kind": "action", "hint": "Enter filter/rank"},
         {"key": "providers_movies", "label": "Movies/Series providers", "value": provider_filter_summary(app, "Movies / Series"), "kind": "action", "hint": "Enter filter/rank"},
+        {"key": "providers_vertical", "label": "Vertical Drama providers", "value": provider_filter_summary(app, "Vertical Drama"), "kind": "action", "hint": "Enter filter/rank"},
         {"key": "external_providers", "label": "External providers", "value": f"{sum(1 for s in app.external_sources if s.get('enabled', True))}/{len(app.external_sources)} enabled" if app.external_sources else "none added", "kind": "action", "hint": "Enter manage"},
         {"key": "reset_settings", "label": "Reset settings", "value": "defaults", "kind": "action", "hint": "Enter resets"},
     ]
@@ -4149,7 +4589,7 @@ def cycle_setting(app, key, direction=1):
     elif key == "parallel_downloads":
         app.parallel_downloads = ((app.parallel_downloads - 1 + direction) % 4) + 1
     elif key == "startup_mode":
-        modes = ["Anime", "Movies / Series"]
+        modes = ["Anime", "Movies / Series", "Vertical Drama"]
         idx = modes.index(app.startup_mode) if app.startup_mode in modes else 0
         app.startup_mode = modes[(idx + direction) % len(modes)]
     elif key == "theme":
@@ -5184,6 +5624,11 @@ def run_tui(stdscr):
                         app.provider_mode = "Movies / Series"
                         app.provider_index = 0
                         app.status = "Movies/Series providers · Enter include · 1-5 priority · Esc back"
+                    elif action == "providers_vertical":
+                        app.provider_open = True
+                        app.provider_mode = "Vertical Drama"
+                        app.provider_index = 0
+                        app.status = "Vertical Drama providers · Enter include · 1-5 priority · Esc back"
                     elif action == "external_providers":
                         app.external_open = True
                         app.external_index = 0
@@ -5425,12 +5870,24 @@ def run_tui(stdscr):
                 def job(job_obj, s=show, eps=episodes, q=quality, m=mode, root=download_root, par=parallel):
                     provider = s["provider"]
                     anime = provider == "Miruro" or str(s.get("subtitle", "")).startswith("Anime")
+                    vertical = bool(s.get("vertical_drama")) or str(s.get("subtitle", "")).startswith("Vertical Drama")
                     job_obj.set_batch_total(len(eps))
                     count = 0
                     skipped = 0
                     errors = []
                     lock = threading.Lock()
                     stop = threading.Event()
+                    temp_dir = None
+                    merged_output = None
+                    if vertical:
+                        title = safe_file_stem(s.get("title") or "Unknown")
+                        base_dir = Path(root) / "Vertical Drama" / title
+                        merged_output = base_dir / f"{title}.mp4"
+                        if merged_output.exists() and merged_output.stat().st_size > 0:
+                            return f"Already downloaded: {merged_output}"
+                        prepare_target_dir(root, base_dir)
+                        temp_dir = base_dir / f".merge-{os.getpid()}-{int(time.time() * 1000)}"
+                        temp_dir.mkdir(parents=True, exist_ok=True)
 
                     def one(index, ep):
                         nonlocal count, skipped
@@ -5441,16 +5898,20 @@ def run_tui(stdscr):
                             stream = resolve_for(s, ep, q, m)
                             if job_obj.cancelled() or stop.is_set():
                                 return
-                            target_dir, base_name, output = resolve_download_target(
-                                root, s, ep, stream["url"], provider)
-                            existing = existing_download(target_dir, base_name)
-                            if existing:
-                                with lock:
-                                    skipped += 1
-                                job_obj.advance_batch()
-                                app.q.put(("notice", f"Skipped existing: {existing.name} · {job_obj.batch_done}/{len(eps)}"))
-                                return
-                            prepare_target_dir(root, target_dir)
+                            if vertical:
+                                ext = media_extension(stream.get("url", ""), provider)
+                                output = temp_dir / f"{index:04d}.{ext}"
+                            else:
+                                target_dir, base_name, output = resolve_download_target(
+                                    root, s, ep, stream["url"], provider)
+                                existing = existing_download(target_dir, base_name)
+                                if existing:
+                                    with lock:
+                                        skipped += 1
+                                    job_obj.advance_batch()
+                                    app.q.put(("notice", f"Skipped existing: {existing.name} · {job_obj.batch_done}/{len(eps)}"))
+                                    return
+                                prepare_target_dir(root, target_dir)
                             download_media(stream, output, provider, anime, job=job_obj,
                                            workers=1, progress_key=key, quality=q)
                             job_obj.clear_progress(key)
@@ -5475,9 +5936,20 @@ def run_tui(stdscr):
                                     errors.append(str(e))
                                 stop.set()
                     if job_obj.cancelled():
+                        if temp_dir:
+                            shutil.rmtree(temp_dir, ignore_errors=True)
                         return f"Download cancelled after {count} episodes"
                     if errors:
+                        if temp_dir:
+                            shutil.rmtree(temp_dir, ignore_errors=True)
                         return f"Downloaded {count} episodes; stopped: {errors[0]}"
+                    if vertical:
+                        files = sorted(temp_dir.glob("*"))
+                        try:
+                            merge_media_files(files, merged_output)
+                        finally:
+                            shutil.rmtree(temp_dir, ignore_errors=True)
+                        return f"Downloaded and merged {count} episodes to {merged_output}"
                     extra = f" ({skipped} already existed)" if skipped else ""
                     return f"Downloaded {count} episodes{extra} to {root}"
                 spawn_job(app, f"Downloading {len(episodes)} episodes ({quality}/{mode})…", job)
