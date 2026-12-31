@@ -2,8 +2,6 @@
 
 A personal terminal media browser written in **Python** (curses TUI). It aggregates Anime, Movies and Series sources, keeps results bound to their provider, shows release sizes/qualities, plays with VLC/mpv, and downloads with progress bars and cancellation.
 
-> The old Rust implementation (`src/`, `Cargo.toml`, `Cargo.lock`, `target/`) and internal notes (`info.md`, `codex.md`) are kept locally but ignored by git — they are not part of the Python project.
-
 ## Features
 
 - Separate **Anime** and **Movies / Series** modes.
@@ -180,7 +178,10 @@ Settings and state are saved to `~/.local/share/nomm/state.json` (on Windows `%A
 
 ```sh
 ./install.sh --uninstall
-# or manually:
+```
+
+ or manually:
+```sh 
 rm -f ~/.local/bin/nomm              # Linux/macOS
 rm -f "$PREFIX/bin/nomm"             # Termux
 rm -rf ~/.local/share/nomm
