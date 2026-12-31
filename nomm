@@ -1377,21 +1377,169 @@ def search_archive(query):
 
 
 # ---------------------------------------------------------------------------
+# Provider filters / ranking
+# ---------------------------------------------------------------------------
+def builtin_provider_key(provider):
+    return {
+        "FourKHdHub": "4KHDHub",
+        "M3u": "M3U",
+        "InternetArchive": "Internet Archive",
+    }.get(provider, provider or "Unknown")
+
+
+def item_provider_key(item):
+    if item.get("provider") == "External":
+        return item.get("provider_label") or "External"
+    return builtin_provider_key(item.get("provider"))
+
+
+def external_provider_key(source, provider=None):
+    engine = source.get("engine")
+    if engine == "stremio":
+        return f"Stremio · {source.get('name', 'Addon')}"
+    if engine == "vega":
+        return source.get("name") or "Vega provider"
+    if engine == "nomm" and provider is not None:
+        return f"{provider.get('name') or provider.get('id')} · {source.get('name', 'External')}"
+    return source.get("name") or "External"
+
+
+def available_provider_keys(mode, external_sources):
+    if mode == "Anime":
+        keys = ["Miruro", "GoAnime"]
+    else:
+        keys = ["4KHDHub", "Stremio", "M3U", "Internet Archive", "GoAnime"]
+    for source in external_sources or []:
+        if not isinstance(source, dict) or not source.get("enabled", True):
+            continue
+        engine = source.get("engine")
+        if engine == "stremio":
+            keys.append(external_provider_key(source))
+        elif engine == "vega":
+            keys.append(external_provider_key(source))
+        elif engine == "nomm":
+            for provider in source.get("providers") or []:
+                if isinstance(provider, dict):
+                    keys.append(external_provider_key(source, provider))
+    return list(dict.fromkeys(keys))
+
+
+def normalize_provider_prefs(value):
+    prefs = {}
+    if not isinstance(value, dict):
+        return prefs
+    for mode in ("Anime", "Movies / Series"):
+        raw = value.get(mode)
+        if not isinstance(raw, dict):
+            raw = {}
+        enabled = raw.get("enabled") if isinstance(raw.get("enabled"), dict) else {}
+        ranks = raw.get("ranks") if isinstance(raw.get("ranks"), dict) else {}
+        clean_enabled = {str(k): bool(v) for k, v in enabled.items()}
+        clean_ranks = {}
+        for k, v in ranks.items():
+            try:
+                rank = int(v)
+            except Exception:
+                continue
+            if 1 <= rank <= 5:
+                clean_ranks[str(k)] = rank
+        prefs[mode] = {"enabled": clean_enabled, "ranks": clean_ranks}
+    return prefs
+
+
+def provider_mode_prefs(provider_prefs, mode):
+    if not isinstance(provider_prefs, dict):
+        provider_prefs = normalize_provider_prefs(provider_prefs)
+    prefs = provider_prefs.get(mode)
+    if not isinstance(prefs, dict):
+        prefs = {"enabled": {}, "ranks": {}}
+    if not isinstance(prefs.get("enabled"), dict):
+        prefs["enabled"] = {}
+    if not isinstance(prefs.get("ranks"), dict):
+        prefs["ranks"] = {}
+    return prefs
+
+
+def provider_is_enabled(provider_prefs, mode, key):
+    return bool(provider_mode_prefs(provider_prefs, mode)["enabled"].get(key, True))
+
+
+def provider_rank(provider_prefs, mode, key):
+    try:
+        rank = int(provider_mode_prefs(provider_prefs, mode)["ranks"].get(key, 0))
+    except Exception:
+        rank = 0
+    return rank if 1 <= rank <= 5 else 0
+
+
+def provider_manager_entries(provider_prefs, mode, external_sources):
+    keys = available_provider_keys(mode, external_sources)
+    prefs = provider_mode_prefs(provider_prefs, mode)
+    enabled = prefs["enabled"]
+    ranks = prefs["ranks"]
+    rows = []
+    for key in keys:
+        is_on = bool(enabled.get(key, True))
+        rank = 0
+        try:
+            r = int(ranks.get(key, 0))
+            if 1 <= r <= 5:
+                rank = r
+        except Exception:
+            pass
+        rows.append({"key": key, "enabled": is_on, "rank": rank})
+    rows.sort(key=lambda row: (0 if row["enabled"] else 1,
+                               row["rank"] if row["rank"] else 99,
+                               row["key"].lower()))
+    return rows
+
+
+def toggle_provider_filter(provider_prefs, mode, key):
+    prefs = provider_mode_prefs(provider_prefs, mode)
+    current = bool(prefs["enabled"].get(key, True))
+    prefs["enabled"][key] = not current
+    return not current
+
+
+def set_provider_rank(provider_prefs, mode, key, rank):
+    prefs = provider_mode_prefs(provider_prefs, mode)
+    if rank <= 0:
+        prefs["ranks"].pop(key, None)
+        return
+    rank = max(1, min(5, int(rank)))
+    for other in list(prefs["ranks"]):
+        if other != key and int(prefs["ranks"][other]) == rank:
+            prefs["ranks"].pop(other, None)
+    prefs["ranks"][key] = rank
+    prefs["enabled"][key] = True
+
+
+# ---------------------------------------------------------------------------
 # Provider aggregation
 # ---------------------------------------------------------------------------
-def search_all(mode, query, external_sources=None):
+def search_all(mode, query, external_sources=None, provider_prefs=None):
+    prefs = provider_mode_prefs(provider_prefs, mode)
+    disabled = {k for k, v in prefs["enabled"].items() if not v}
+    ranks = prefs["ranks"]
+
+    def allowed(key):
+        return key not in disabled
+
     if mode == "Anime":
-        providers = [("Miruro", lambda: search_miruro(query))]
+        providers = [("Miruro", lambda: search_miruro(query))] if allowed("Miruro") else []
     else:
-        providers = [
-            ("4KHDHub", lambda: search_4khdhub(query)),
-            ("Stremio", lambda: search_stremio(query)),
-            ("M3U", lambda: search_m3u(query)),
-            ("Internet Archive", lambda: search_archive(query)),
-        ]
-    if goanime_bridge_available():
+        providers = []
+        if allowed("4KHDHub"):
+            providers.append(("4KHDHub", lambda: search_4khdhub(query)))
+        if allowed("Stremio"):
+            providers.append(("Stremio", lambda: search_stremio(query)))
+        if allowed("M3U"):
+            providers.append(("M3U", lambda: search_m3u(query)))
+        if allowed("Internet Archive"):
+            providers.append(("Internet Archive", lambda: search_archive(query)))
+    if goanime_bridge_available() and allowed("GoAnime"):
         providers.append(("GoAnime", lambda: search_goanime(query, mode)))
-    providers.extend(external_search_tasks(external_sources or [], mode, query))
+    providers.extend(external_search_tasks(external_sources or [], mode, query, disabled))
     out = queue.Queue()
     for name, fn in providers:
         def run(name=name, fn=fn):
@@ -1428,7 +1576,20 @@ def search_all(mode, query, external_sources=None):
             errors.append(f"{name}: {payload}")
     if not results and errors:
         raise ProviderError(errors[0])
-    results.sort(key=lambda item: item["title"].lower())
+    if disabled:
+        results = [item for item in results if item_provider_key(item) not in disabled]
+
+    def result_sort_key(item):
+        provider_key = item_provider_key(item)
+        try:
+            rank = int(ranks.get(provider_key, 0))
+            if not 1 <= rank <= 5:
+                rank = 99
+        except Exception:
+            rank = 99
+        return (rank, item["title"].lower())
+
+    results.sort(key=result_sort_key)
     seen = set()
     unique = []
     for item in results:
@@ -1653,6 +1814,180 @@ def _pick_stream(streams, quality):
     return max(streams, key=score)
 
 
+def _parse_total_size_from_headers(headers):
+    cr = headers.get("Content-Range") or headers.get("content-range") or ""
+    if "/" in cr:
+        try:
+            total = int(cr.rsplit("/", 1)[-1].strip())
+            if total > 0:
+                return total
+        except Exception:
+            pass
+    for name in ("Content-Length", "content-length"):
+        val = headers.get(name)
+        if val:
+            try:
+                total = int(str(val).strip())
+                if total > 0:
+                    return total
+            except Exception:
+                pass
+    return 0
+
+
+def _probe_direct_size(stream, timeout=12):
+    if not isinstance(stream, dict):
+        return 0
+    url = stream.get("url", "")
+    if not str(url).startswith(("http://", "https://")):
+        return 0
+    headers = _request_headers(stream)
+    sess = session()
+    # HEAD is cheap when supported.
+    try:
+        r = sess.head(url, headers=headers, allow_redirects=True, timeout=timeout)
+        if r.status_code < 400:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            total = _parse_total_size_from_headers(r.headers)
+            if total > 0 and "mpegurl" not in ctype:
+                return total
+    except Exception:
+        pass
+    # Range probe works even when HEAD is blocked.
+    r = None
+    try:
+        r = sess.get(url, headers={**headers, "Range": "bytes=0-0"},
+                     allow_redirects=True, timeout=timeout, stream=True)
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if r.status_code >= 400 or "mpegurl" in ctype or "text/html" in ctype:
+            return 0
+        return _parse_total_size_from_headers(r.headers)
+    except Exception:
+        return 0
+    finally:
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+
+def _hls_stream_size(stream, timeout=12, depth=0):
+    if depth > 2:
+        return 0
+    url = stream.get("url", "")
+    base_headers = _request_headers(stream)
+    try:
+        r = session().get(url, headers=base_headers, timeout=timeout)
+        if r.status_code >= 400:
+            return 0
+        text = r.text
+        final_url = r.url or url
+    except Exception:
+        return 0
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if "#EXT-X-STREAM-INF" in text:
+        best_url = None
+        best_bw = -1
+        for idx, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF"):
+                bw = 0
+                m = re.search(r"BANDWIDTH=(\d+)", line)
+                if m:
+                    bw = int(m.group(1))
+                nxt = next((l for l in lines[idx + 1:] if not l.startswith("#")), None)
+                if nxt and bw > best_bw:
+                    best_bw = bw
+                    best_url = urllib.parse.urljoin(final_url, nxt)
+        if best_url:
+            child = copy.deepcopy(stream)
+            child["url"] = best_url
+            return _hls_stream_size(child, timeout=timeout, depth=depth + 1)
+        return 0
+    segments = []
+    for line in lines:
+        if line.startswith("#"):
+            continue
+        segments.append(urllib.parse.urljoin(final_url, line))
+    if not segments:
+        return 0
+    seg_stream = copy.deepcopy(stream)
+    seg_stream.pop("referer", None)
+    # Keep headers; use a modest worker count so phones/Termux aren't overloaded.
+    def probe_segment(seg_url):
+        child = copy.deepcopy(seg_stream)
+        child["url"] = seg_url
+        return _probe_direct_size(child, timeout=timeout)
+
+    workers = min(12, max(2, len(segments)))
+    total = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for size in pool.map(probe_segment, segments[:400]):
+            if size > 0:
+                total += size
+    return total
+
+
+def _stream_is_hls(stream):
+    url = str(stream.get("url") or "").lower()
+    meta = f"{stream.get('title','')} {stream.get('subtitle','')}".lower()
+    return ".m3u8" in url or "m3u8" in meta or "hls" in meta
+
+
+def probe_stream_size(stream, timeout=12):
+    """Ask the stream host for the real file size using HEAD/Range probes."""
+    if _stream_is_hls(stream):
+        return _hls_stream_size(stream, timeout=timeout)
+    return _probe_direct_size(stream, timeout=timeout)
+
+
+def _apply_size(item, size_bytes):
+    if not size_bytes or size_bytes <= 0:
+        return
+    text = human_size_bytes(size_bytes)
+    if not text:
+        return
+    item["size_bytes"] = size_bytes
+    item["size"] = text
+    subtitle = str(item.get("subtitle") or "")
+    if text not in subtitle:
+        item["subtitle"] = (subtitle + f" · {text}").strip(" ·")
+
+
+def _probe_items_sizes(items, stream_getter, max_workers=3, max_items=16):
+    targets = items[:max_items]
+    if not targets:
+        return
+
+    def probe(item):
+        for attempt in range(2):
+            try:
+                streams = stream_getter(item)
+                if isinstance(streams, dict):
+                    streams = [streams]
+                for stream in (streams or [])[:2]:
+                    size = probe_stream_size(stream)
+                    if size > 0:
+                        return item, size
+            except Exception:
+                pass
+            if attempt == 0:
+                time.sleep(0.25)
+        return item, 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(targets))) as pool:
+        for item, size in pool.map(probe, targets):
+            if size > 0:
+                _apply_size(item, size)
+            else:
+                # Last resort when a host refuses size probes: use the size text
+                # already present in the provider's release title.
+                m = SIZE_RE.search(str(item.get("title") or "") + " " + str(item.get("subtitle") or ""))
+                if m:
+                    text = f"{m.group(1)} {m.group(2).upper()}"
+                    _apply_size(item, _size_to_bytes(text))
+
+
 def _stream_release_items(base_item, streams):
     out = []
     for idx, stream in enumerate(streams):
@@ -1665,6 +2000,7 @@ def _stream_release_items(base_item, streams):
         item["number"] = None
         item["release"] = True
         out.append(item)
+    _probe_items_sizes(out, lambda item: item.get("external_stream") or {})
     return out
 
 
@@ -2120,6 +2456,14 @@ def vega_episodes(item):
             })
             releases.append(child)
     if releases:
+        _probe_items_sizes(
+            releases,
+            lambda child: vega_fetch_streams(
+                child,
+                child.get("external_vega_link") or child.get("external_link"),
+                child.get("external_type"),
+            ),
+        )
         return releases
     # fallback: resolve the item link directly into stream choices
     try:
@@ -2204,7 +2548,7 @@ def fetch_external_source(value):
                 ptype = str(entry.get("type") or "global").lower()
                 path = str(entry.get("path") or f"dist/{value}").strip("/")
                 module_base = f"{base}/{path}"
-                enabled_default = value in VEGA_DEFAULT_ENABLED
+                enabled_default = False
                 sources.append({
                     "url": manifest_url,
                     "name": f"{group_name} · {display}",
@@ -2242,7 +2586,7 @@ def fetch_external_source(value):
             "name": data.get("name") or derived_name,
             "engine": "nomm",
             "providers": providers,
-            "enabled": True,
+            "enabled": False,
             "added_at": time.time(),
         }
     if isinstance(data, dict) and "resources" in data and "types" in data:
@@ -2253,27 +2597,37 @@ def fetch_external_source(value):
             "name": data.get("name") or "Stremio addon",
             "engine": "stremio",
             "manifest": data,
-            "enabled": True,
+            "enabled": False,
             "added_at": time.time(),
         }
     raise ProviderError("unsupported manifest JSON (expected Stremio addon manifest or nomm providers JSON)")
 
 
-def external_search_tasks(sources, mode, query):
+def external_search_tasks(sources, mode, query, disabled=None):
+    disabled = disabled or set()
     tasks = []
     for source in sources or []:
         if not isinstance(source, dict) or not source.get("enabled", True):
             continue
         engine = source.get("engine")
         if engine == "stremio":
+            key = external_provider_key(source)
+            if key in disabled:
+                continue
             tasks.append((f"Stremio:{source.get('name', 'addon')}",
                           lambda s=source: stremio_search(s, mode, query)))
         elif engine == "nomm":
             for provider in source.get("providers") or []:
                 if isinstance(provider, dict) and provider.get("id"):
+                    key = external_provider_key(source, provider)
+                    if key in disabled:
+                        continue
                     tasks.append((f"{source.get('name', 'source')}:{provider.get('name', provider.get('id'))}",
                                   lambda s=source, p=provider: search_generic_provider(s, p, mode, query)))
         elif engine == "vega":
+            key = external_provider_key(source)
+            if key in disabled:
+                continue
             tasks.append((f"Vega:{source.get('name', 'provider')}",
                           lambda s=source: search_vega_provider(s, mode, query)))
     return tasks
@@ -2289,6 +2643,8 @@ DEFAULT_STATE = {
     "parallel_downloads": 3, "audio_languages": "en,pt-BR,pt",
     "subtitles": True, "remember_position": True, "startup_mode": "Anime",
     "external_sources": [],
+    "provider_prefs": {"Anime": {"enabled": {}, "ranks": {}},
+                       "Movies / Series": {"enabled": {}, "ranks": {}}},
 }
 QUALITIES = ["best", "1080p", "720p", "480p", "360p"]
 DOWNLOAD_QUALITIES = ["same", "best", "1080p", "720p", "480p", "360p"]
@@ -2333,6 +2689,7 @@ def load_state():
     state["remember_position"] = bool(state.get("remember_position", True))
     if not isinstance(state.get("external_sources"), list):
         state["external_sources"] = []
+    state["provider_prefs"] = normalize_provider_prefs(state.get("provider_prefs"))
     return state
 
 
@@ -3392,6 +3749,10 @@ class App:
         self.remember_position = bool(saved.get("remember_position", True))
         self.startup_mode = saved.get("startup_mode", "Anime")
         self.external_sources = copy.deepcopy(saved.get("external_sources") or [])
+        self.provider_prefs = normalize_provider_prefs(saved.get("provider_prefs"))
+        self.provider_open = False
+        self.provider_mode = "Anime"
+        self.provider_index = 0
         self.external_open = False
         self.external_index = 0
         self.external_adding = False
@@ -3416,6 +3777,7 @@ class App:
             "subtitles": self.subtitles, "remember_position": self.remember_position,
             "startup_mode": self.startup_mode,
             "external_sources": self.external_sources,
+            "provider_prefs": self.provider_prefs,
         })
         save_state(state)
 
@@ -3477,6 +3839,15 @@ def safe_addstr(stdscr, y, x, text, attr=0, max_width=None):
         pass
 
 
+def provider_filter_summary(app, mode):
+    entries = provider_manager_entries(app.provider_prefs, mode, app.external_sources)
+    if not entries:
+        return "no providers"
+    enabled = sum(1 for row in entries if row["enabled"])
+    ranked = sum(1 for row in entries if row["rank"])
+    return f"{enabled}/{len(entries)} included" + (f" · {ranked} ranked" if ranked else "")
+
+
 def settings_rows(app):
     return [
         {"key": "player", "label": "Player", "value": "VLC" if app.player == "vlc" else "mpv", "kind": "cycle", "hint": "l cycles"},
@@ -3492,6 +3863,8 @@ def settings_rows(app):
         {"key": "theme", "label": "Theme", "value": app.theme, "kind": "cycle", "hint": "t cycles themes"},
         {"key": "clear_history", "label": "Clear watch history", "value": f"{len(app.history)} entries", "kind": "action", "hint": "Enter clears"},
         {"key": "clear_favorites", "label": "Clear favorites", "value": f"{len(app.favorites)} entries", "kind": "action", "hint": "Enter clears"},
+        {"key": "providers_anime", "label": "Anime providers", "value": provider_filter_summary(app, "Anime"), "kind": "action", "hint": "Enter filter/rank"},
+        {"key": "providers_movies", "label": "Movies/Series providers", "value": provider_filter_summary(app, "Movies / Series"), "kind": "action", "hint": "Enter filter/rank"},
         {"key": "external_providers", "label": "External providers", "value": f"{sum(1 for s in app.external_sources if s.get('enabled', True))}/{len(app.external_sources)} enabled" if app.external_sources else "none added", "kind": "action", "hint": "Enter manage"},
         {"key": "reset_settings", "label": "Reset settings", "value": "defaults", "kind": "action", "hint": "Enter resets"},
     ]
@@ -3533,6 +3906,7 @@ def reset_settings(app):
     app.remember_position = True
     app.download_dir = str(DOWNLOAD_DIR)
     app.parallel_downloads = 3
+    app.provider_prefs = normalize_provider_prefs({})
     app.startup_mode = "Anime"
     app.theme = "Mocha"
     app.light_theme = False
@@ -3649,10 +4023,12 @@ def compose_footer(app, active_jobs, total_w, max_lines, c_green, c_yellow, c_cy
         progress_line = progress_line[:avail_w]
         lines.append((progress_line, c_green | curses.A_BOLD))
 
-    if app.external_open:
-        help_text = "External providers: a add · d remove · Enter toggle · r refresh · Esc back · q quit"
+    if app.provider_open:
+        help_text = "Enter include · 1-5 priority · 0 clear · j/k move · Esc back"
+    elif app.external_open:
+        help_text = "a add · d remove · Enter toggle · u off all · U on all · r refresh · Esc back · q quit"
         if total_w < 76:
-            help_text = "a add · d remove · Enter toggle · r refresh · Esc back · q quit"
+            help_text = "a add · d remove · Enter · u off · U on · Esc back · q quit"
     elif app.quality_mode:
         help_text = "Enter/p play · d download · Esc back to episodes · q quit"
         if total_w < 64:
@@ -3737,7 +4113,36 @@ def draw(stdscr, app):
     main_y = header_h
     main_h = max(3, h - header_h - footer_h)
 
-    if app.external_open:
+    if app.provider_open:
+        entries = provider_manager_entries(app.provider_prefs, app.provider_mode, app.external_sources)
+        app.provider_index = max(0, min(app.provider_index, len(entries) - 1)) if entries else 0
+        draw_box(stdscr, main_y, 0, main_h, total_w,
+                 title=f"Providers — {app.provider_mode}", accent=c_blue,
+                 title_attr=c_cyan | curses.A_BOLD)
+        iy = main_y + 1
+        ix = 2
+        iw = total_w - 4
+        ih = main_h - 2
+        safe_addstr(stdscr, iy, ix,
+                    "Enter toggle include · 1-5 set priority · 0 clear priority · j/k move · Esc back",
+                    c_blue, iw)
+        visible_rows = max(1, ih - 1)
+        start = 0
+        if app.provider_index >= visible_rows:
+            start = app.provider_index - visible_rows + 1
+        for row_offset in range(visible_rows):
+            idx = start + row_offset
+            if idx >= len(entries):
+                break
+            row = entries[idx]
+            selected = idx == app.provider_index
+            mark = "x" if row["enabled"] else " "
+            rank_text = f"#{row['rank']}" if row["rank"] else "--"
+            line = f"[{mark}] {rank_text:>2}  {row['key']}"
+            line = line.ljust(iw)[:iw]
+            attr = curses.A_REVERSE | curses.A_BOLD if selected else (c_cyan if row["enabled"] else c_blue)
+            safe_addstr(stdscr, iy + 1 + row_offset, ix, line, attr, iw)
+    elif app.external_open:
         draw_box(stdscr, main_y, 0, main_h, total_w, title="External Providers", accent=c_blue,
                  title_attr=c_cyan | curses.A_BOLD)
         iy = main_y + 1
@@ -3745,7 +4150,7 @@ def draw(stdscr, app):
         iw = total_w - 4
         ih = main_h - 2
         safe_addstr(stdscr, iy, ix,
-                    "Add Stremio addon manifest URLs or nomm providers JSON (URL/path) · a add · d remove · Enter toggle · r refresh · Esc back",
+                    "Add Stremio/nomm/Vega source · a add · d remove · Enter toggle · u all off · U all on · r refresh · Esc back",
                     c_blue, iw)
         y = iy + 1
         if app.external_adding:
@@ -4115,6 +4520,48 @@ def run_tui(stdscr):
             cancel_active_downloads(app)
             continue
 
+        if app.provider_open:
+            entries = provider_manager_entries(app.provider_prefs, app.provider_mode, app.external_sources)
+            if entries:
+                app.provider_index = max(0, min(app.provider_index, len(entries) - 1))
+            else:
+                app.provider_index = 0
+            if key in (27, ord('o')):
+                app.provider_open = False
+                app.status = "Provider filters saved · Esc back · o settings"
+            elif key == ord('q'):
+                break
+            elif key in (curses.KEY_UP, ord('k')) and entries:
+                app.provider_index = (app.provider_index - 1) % len(entries)
+            elif key in (curses.KEY_DOWN, ord('j')) and entries:
+                app.provider_index = (app.provider_index + 1) % len(entries)
+            elif key in (10, 13, 32) and entries:
+                row = entries[app.provider_index]
+                key_name = row["key"]
+                now_on = toggle_provider_filter(app.provider_prefs, app.provider_mode, key_name)
+                app.save()
+                new_entries = provider_manager_entries(app.provider_prefs, app.provider_mode, app.external_sources)
+                app.provider_index = next((i for i, r in enumerate(new_entries) if r["key"] == key_name), 0)
+                app.status = f"{key_name}: {'included' if now_on else 'excluded'} for {app.provider_mode}"
+            elif key in (ord('1'), ord('2'), ord('3'), ord('4'), ord('5')) and entries:
+                row = entries[app.provider_index]
+                key_name = row["key"]
+                rank = key - ord('0')
+                set_provider_rank(app.provider_prefs, app.provider_mode, key_name, rank)
+                app.save()
+                new_entries = provider_manager_entries(app.provider_prefs, app.provider_mode, app.external_sources)
+                app.provider_index = next((i for i, r in enumerate(new_entries) if r["key"] == key_name), 0)
+                app.status = f"{key_name}: priority #{rank} for {app.provider_mode}"
+            elif key in (ord('0'), ord('`')) and entries:
+                row = entries[app.provider_index]
+                key_name = row["key"]
+                set_provider_rank(app.provider_prefs, app.provider_mode, key_name, 0)
+                app.save()
+                new_entries = provider_manager_entries(app.provider_prefs, app.provider_mode, app.external_sources)
+                app.provider_index = next((i for i, r in enumerate(new_entries) if r["key"] == key_name), 0)
+                app.status = f"{key_name}: priority cleared for {app.provider_mode}"
+            continue
+
         if app.external_open:
             if app.external_adding:
                 if key in (10, 13):
@@ -4161,6 +4608,16 @@ def run_tui(stdscr):
                 src["enabled"] = not src.get("enabled", True)
                 app.save()
                 app.status = f"{src.get('name', 'source')}: {'enabled' if src['enabled'] else 'disabled'}"
+            elif key == ord('u') and sources:
+                for src in sources:
+                    src["enabled"] = False
+                app.save()
+                app.status = f"All {len(sources)} external providers disabled"
+            elif key == ord('U') and sources:
+                for src in sources:
+                    src["enabled"] = True
+                app.save()
+                app.status = f"All {len(sources)} external providers enabled"
             elif key == ord('r') and sources:
                 src = sources[app.external_index]
                 app.status = f"Refreshing {src.get('name', 'source')}…"
@@ -4242,6 +4699,16 @@ def run_tui(stdscr):
                         app.favorites = []
                         app.save()
                         app.status = "Favorites cleared"
+                    elif action == "providers_anime":
+                        app.provider_open = True
+                        app.provider_mode = "Anime"
+                        app.provider_index = 0
+                        app.status = "Anime providers · Enter include · 1-5 priority · Esc back"
+                    elif action == "providers_movies":
+                        app.provider_open = True
+                        app.provider_mode = "Movies / Series"
+                        app.provider_index = 0
+                        app.status = "Movies/Series providers · Enter include · 1-5 priority · Esc back"
                     elif action == "external_providers":
                         app.external_open = True
                         app.external_index = 0
@@ -4268,7 +4735,8 @@ def run_tui(stdscr):
                 app.selected = 0
                 app.status = f"Searching {app.mode.upper()} sources…"
                 ext = copy.deepcopy(app.external_sources)
-                app.spawn("search", lambda m=app.mode, q=query, e=ext: search_all(m, q, e))
+                prefs = copy.deepcopy(app.provider_prefs)
+                app.spawn("search", lambda m=app.mode, q=query, e=ext, p=prefs: search_all(m, q, e, p))
             elif key == 27:
                 app.searching = False
                 app.query = ""
