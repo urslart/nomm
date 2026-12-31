@@ -3610,6 +3610,87 @@ def apply_theme(app):
     app._applied_theme = app.theme
 
 
+def compose_footer(app, active_jobs, total_w, max_lines, c_green, c_yellow, c_cyan, c_blue):
+    """Build responsive footer lines (progress bar, status, hints) for any width."""
+    avail_w = max(8, total_w - 2)
+    lines = []
+    progress_line = ""
+    if active_jobs:
+        job = active_jobs[0]
+        fraction, detail = job.snapshot()
+        label = collapse(job.label)
+        if len(active_jobs) > 1:
+            label = f"{len(active_jobs)} downloads · {label}"
+        bar_w = max(6, min(24, avail_w // 4))
+        if fraction is None:
+            pos = int(time.time() * 8) % max(1, bar_w)
+            bar = "░" * pos + "█" + "░" * max(0, bar_w - pos - 1)
+            pct_text = "…"
+        else:
+            filled = max(0, min(bar_w, int(round(bar_w * fraction))))
+            bar = "█" * filled + "░" * (bar_w - filled)
+            pct_text = f"{int(round(fraction * 100))}%"
+        bar_text = f"[{bar}]"
+        fixed_len = 1 + 1 + len(bar_text) + 1 + len(pct_text)
+        label_room = max(4, avail_w - fixed_len - 2)
+        if len(label) > label_room:
+            label = label[:max(1, label_room - 1)] + "…"
+        progress_line = f" {label} {bar_text} {pct_text}"
+        if len(progress_line) > avail_w:
+            # Last resort: keep the bar and percentage visible by dropping the label.
+            progress_line = f" {bar_text} {pct_text}"
+        detail = collapse(detail)
+        rem = avail_w - len(progress_line)
+        if rem > 2 and detail:
+            progress_line += " " + detail[:rem - 1]
+        rem = avail_w - len(progress_line)
+        if rem >= 4:
+            progress_line += " (x)"
+        progress_line = progress_line[:avail_w]
+        lines.append((progress_line, c_green | curses.A_BOLD))
+
+    if app.external_open:
+        help_text = "External providers: a add · d remove · Enter toggle · r refresh · Esc back · q quit"
+        if total_w < 76:
+            help_text = "a add · d remove · Enter toggle · r refresh · Esc back · q quit"
+    elif app.quality_mode:
+        help_text = "Enter/p play · d download · Esc back to episodes · q quit"
+        if total_w < 64:
+            help_text = "Enter/p play · d download · Esc back · q quit"
+    elif app.episode_mode:
+        help_text = "Enter/p pick quality or play · d download · a download all · s Syncplay · Esc back · o settings · q quit"
+        if total_w < 84:
+            help_text = "Enter/p play · d download · a all · s Syncplay · Esc back · q quit"
+    else:
+        help_text = "Enter open · / search · r repeat · c continue · Tab mode · f fav · F favs · h history · o settings · q quit"
+        if total_w < 88:
+            help_text = "Enter open · / search · c continue · o settings · q quit"
+
+    busy_words = ("Searching", "Loading", "Resolving", "Preparing", "Connecting", "Downloading", "Starting")
+    status_prefix = "… " if any(word in app.status for word in busy_words) else "● "
+    status_text = collapse(status_prefix + app.status)
+    if len(status_text) > avail_w:
+        status_text = status_text[:max(1, avail_w - 1)] + "…"
+    status_lines = [status_text]
+    help_lines = wrap_text(help_text, avail_w) or [""]
+    toggle_text = "Quick toggles: l player · v quality · b sub/dub · t theme · x cancel · q quit"
+    toggle_lines = wrap_text(toggle_text, avail_w) if total_w >= 68 else []
+
+    status_attr = c_yellow | (curses.A_BOLD if status_prefix == "… " else 0)
+    selected = []
+    if progress_line:
+        selected.append((progress_line, c_green | curses.A_BOLD))
+    if status_lines:
+        selected.append((status_lines[0], status_attr))
+    for hline in help_lines:
+        if len(selected) < max_lines:
+            selected.append((hline, c_cyan))
+    for tline in toggle_lines:
+        if len(selected) < max_lines:
+            selected.append((tline, c_blue))
+    return selected[:max(1, max_lines)]
+
+
 def draw(stdscr, app):
     stdscr.erase()
     h, w = stdscr.getmaxyx()
@@ -3649,11 +3730,12 @@ def draw(stdscr, app):
     header_h = 3
     with app.jobs_lock:
         active_jobs = list(app.jobs)
-    footer_h = 4 if active_jobs else 3
+    max_footer = max(3, h - header_h - 3)
+    footer_lines = compose_footer(app, active_jobs, total_w, max_footer,
+                                  c_green, c_yellow, c_cyan, c_blue)
+    footer_h = max(1, len(footer_lines))
     main_y = header_h
-    main_h = h - header_h - footer_h
-    if main_h < 5:
-        main_h = 5
+    main_h = max(3, h - header_h - footer_h)
 
     if app.external_open:
         draw_box(stdscr, main_y, 0, main_h, total_w, title="External Providers", accent=c_blue,
@@ -3865,41 +3947,9 @@ def draw(stdscr, app):
                 safe_addstr(stdscr, ry + i, rx, text, attr, rw)
 
     # ---- footer ----------------------------------------------------------
-    if app.external_open:
-        help_text = "External providers: a add · d remove · Enter toggle · r refresh · Esc back · q quit"
-    elif app.quality_mode:
-        help_text = "Enter/p play · d download · Esc back to episodes · q quit"
-    elif app.episode_mode:
-        help_text = "Enter/p pick quality or play · d download · a download all · s Syncplay · Esc back · o settings · q quit"
-    else:
-        help_text = "Enter open · / search · r repeat · c continue · Tab mode · f fav · F favs · h history · o settings · q quit"
-    if active_jobs:
-        job = active_jobs[0]
-        fraction, detail = job.snapshot()
-        label = job.label
-        if len(active_jobs) > 1:
-            label = f"{len(active_jobs)} downloads · {label}"
-        bar_w = max(12, min(30, total_w // 4))
-        if fraction is None:
-            inner = max(4, bar_w - 4)
-            pos = int(time.time() * 8) % inner
-            bar = "░" * pos + "████" + "░" * max(0, inner - pos - 4)
-            pct_text = "…"
-        else:
-            filled = max(0, min(bar_w, int(round(bar_w * fraction))))
-            bar = "█" * filled + "░" * (bar_w - filled)
-            pct_text = f"{int(round(fraction * 100))}%"
-        detail = (detail or "").strip()
-        line = f" {label}  [{bar}] {pct_text}  {detail}   (x cancels)"
-        safe_addstr(stdscr, h - 4, 1, line, c_green | curses.A_BOLD, total_w - 2)
-    busy_words = ("Searching", "Loading", "Resolving", "Preparing", "Connecting", "Downloading", "Starting")
-    status_prefix = "… " if any(word in app.status for word in busy_words) else "● "
-    safe_addstr(stdscr, h - 3, 1, status_prefix + app.status,
-                c_yellow | (curses.A_BOLD if status_prefix == "… " else 0), total_w - 2)
-    safe_addstr(stdscr, h - 2, 1, help_text, c_cyan, total_w - 2)
-    safe_addstr(stdscr, h - 1, 1,
-                "Quick toggles: l player · v quality · b sub/dub · t theme · x cancel download · q quit",
-                c_blue, total_w - 2)
+    footer_y = h - len(footer_lines)
+    for offset, (text, attr) in enumerate(footer_lines):
+        safe_addstr(stdscr, footer_y + offset, 1, text, attr, total_w - 2)
     stdscr.refresh()
 
 
