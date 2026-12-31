@@ -142,7 +142,7 @@ Copy-Item -Force (Join-Path $Here "nomm") (Join-Path $InstallDir "nomm.py")
 if (Test-Path (Join-Path $Here "bridge")) {
     Copy-Item -Recurse -Force (Join-Path $Here "bridge") (Join-Path $InstallDir "bridge")
 }
-foreach ($extra in @("vega_bridge.js", "package.json", "package-lock.json")) {
+foreach ($extra in @("vega_bridge.js", "dramabox_decrypt.js", "package.json", "package-lock.json")) {
     $srcExtra = Join-Path $Here $extra
     if (Test-Path $srcExtra) { Copy-Item -Force $srcExtra (Join-Path $InstallDir $extra) }
 }

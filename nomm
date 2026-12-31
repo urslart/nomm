@@ -4008,10 +4008,39 @@ def _mp4_sample_ranges(data, moov_s, moov_e):
     return ranges
 
 
+def _cryptography_available():
+    try:
+        import cryptography  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _dramabox_decrypt_mp4_via_node(data, url):
+    node = find_executable("node")
+    script = APP_DIR / "dramabox_decrypt.js"
+    if not node or not script.is_file():
+        raise ProviderError("DramaBox decryption needs the cryptography module or Node.js")
+    tmpdir = Path(tempfile.mkdtemp(prefix="nomm-dbx-"))
+    in_path = tmpdir / "in.mp4"
+    out_path = tmpdir / "out.mp4"
+    try:
+        in_path.write_bytes(data)
+        proc = subprocess.run([node, str(script), str(in_path), str(out_path), str(url)],
+                              capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not out_path.is_file():
+            raise ProviderError("DramaBox decryption failed: " + _last_line(proc.stderr or proc.stdout))
+        return out_path.read_bytes()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def _dramabox_decrypt_mp4(data, url):
     host = _dramabox_host(url)
     if not host:
         return data
+    if not _cryptography_available():
+        return _dramabox_decrypt_mp4_via_node(data, url)
     moov = _find_mp4_box(data, 0, len(data), b"moov")
     if not moov:
         return data
@@ -5867,10 +5896,11 @@ def run_tui(stdscr):
                 quality, mode = app.download_quality_str(), app.audio_mode()
                 download_root = app.download_path()
                 parallel = app.parallel_downloads
-                def job(job_obj, s=show, eps=episodes, q=quality, m=mode, root=download_root, par=parallel):
+                vertical_ui = app.mode == "Vertical Drama"
+                def job(job_obj, s=show, eps=episodes, q=quality, m=mode, root=download_root, par=parallel, vm=vertical_ui):
                     provider = s["provider"]
                     anime = provider == "Miruro" or str(s.get("subtitle", "")).startswith("Anime")
-                    vertical = bool(s.get("vertical_drama")) or str(s.get("subtitle", "")).startswith("Vertical Drama")
+                    vertical = vm or bool(s.get("vertical_drama")) or str(s.get("subtitle", "")).startswith("Vertical Drama")
                     job_obj.set_batch_total(len(eps))
                     count = 0
                     skipped = 0
@@ -5944,11 +5974,14 @@ def run_tui(stdscr):
                             shutil.rmtree(temp_dir, ignore_errors=True)
                         return f"Downloaded {count} episodes; stopped: {errors[0]}"
                     if vertical:
-                        files = sorted(temp_dir.glob("*"))
+                        app.q.put(("notice", "Merging downloaded episodes…"))
+                        files = sorted(p for p in temp_dir.glob("*") if p.is_file())
                         try:
                             merge_media_files(files, merged_output)
-                        finally:
-                            shutil.rmtree(temp_dir, ignore_errors=True)
+                        except Exception as e:
+                            return (f"Downloaded {count} episodes but merge failed: {e}; "
+                                    f"files kept at {temp_dir}")
+                        shutil.rmtree(temp_dir, ignore_errors=True)
                         return f"Downloaded and merged {count} episodes to {merged_output}"
                     extra = f" ({skipped} already existed)" if skipped else ""
                     return f"Downloaded {count} episodes{extra} to {root}"
@@ -5970,6 +6003,41 @@ def main():
         return 0
     if len(sys.argv) > 1 and sys.argv[1] == "--version":
         print("nomm (python)")
+        return 0
+    if len(sys.argv) > 1 and sys.argv[1] in ("--merge", "merge"):
+        if len(sys.argv) < 3:
+            print("Usage: nomm --merge <episodes-folder> [output.mp4]")
+            return 1
+        source = Path(sys.argv[2]).expanduser()
+        if source.is_dir():
+            video_exts = {".mp4", ".mkv", ".ts", ".webm", ".m4v", ".avi"}
+            files = [p for p in source.iterdir()
+                     if p.is_file() and p.suffix.lower() in video_exts and not p.name.startswith(".")]
+            def sort_key(path):
+                num = episode_number_from_text(path.name)
+                return (num is None, num if num is not None else 0, path.name.lower())
+            files.sort(key=sort_key)
+        elif source.is_file():
+            files = [source]
+        else:
+            files = []
+            print(f"No such folder or file: {source}")
+            return 1
+        if not files:
+            print("No video files found to merge")
+            return 1
+        if len(sys.argv) > 3:
+            output = Path(sys.argv[3]).expanduser()
+        elif source.is_dir():
+            output = source / f"{source.name}.mp4"
+        else:
+            output = source.with_name(source.stem + ".mp4")
+        try:
+            merge_media_files(files, output)
+        except Exception as e:
+            print(f"Merge failed: {e}")
+            return 1
+        print(f"Merged {len(files)} files into {output}")
         return 0
     try:
         curses.wrapper(run_tui)
