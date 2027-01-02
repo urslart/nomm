@@ -4224,13 +4224,27 @@ def download_media(stream, output, provider=None, anime=False, job=None, workers
                     pass
 
 
-def _android_open_command(url):
-    opener = find_executable("termux-open-url") or find_executable("termux-open")
-    if opener:
-        return [opener, url], "Android player"
-    am = find_executable("am")
+def _android_open_command(target):
+    target = str(target)
+    is_local = not target.startswith(("http://", "https://"))
+    if is_local:
+        opener = find_executable("termux-open")
+        if opener:
+            return [opener, target], "Android player"
+    else:
+        opener = find_executable("termux-open-url") or find_executable("termux-open")
+        if opener:
+            return [opener, target], "Android player"
+    am = find_executable("am", ("/system/bin/am", "/system/xbin/am"))
     if am:
-        return [am, "start", "-a", "android.intent.action.VIEW", "-d", url], "Android player"
+        if is_local:
+            try:
+                uri = Path(target).resolve().as_uri()
+            except Exception:
+                uri = target
+            return [am, "start", "-a", "android.intent.action.VIEW",
+                    "-d", uri, "-t", "video/mp4"], "Android player"
+        return [am, "start", "-a", "android.intent.action.VIEW", "-d", target], "Android player"
     return None, None
 
 
@@ -4288,6 +4302,39 @@ def play_stream(stdscr, app, stream, provider):
             stream["cookie"] = None
         except Exception as e:
             app.status = f"Could not decrypt stream: {e}"
+            return
+    if IS_ANDROID and not str(stream.get("url", "")).startswith("file://") and _stream_is_hls(stream):
+        app.status = "Preparing stream for Android player…"
+        try:
+            pdir = Path.home() / ".cache" / "nomm" / "playback"
+            pdir.mkdir(parents=True, exist_ok=True)
+            temp_play = pdir / f"play-{os.getpid()}-{int(time.time() * 1000)}.mp4"
+            download_hls_custom(stream, temp_play, workers=2, quality="best")
+            stream = copy.deepcopy(stream)
+            stream["url"] = str(temp_play)
+            stream["referer"] = None
+            stream["origin"] = None
+            stream["cookie"] = None
+        except Exception as e:
+            app.status = f"Could not prepare stream: {e}"
+            return
+    if IS_ANDROID:
+        cmd, player_name = _android_open_command(stream.get("url", ""))
+        if cmd:
+            curses.def_prog_mode()
+            curses.endwin()
+            try:
+                subprocess.Popen(cmd)
+                code, play_error = 0, ""
+            except Exception as e:
+                code, play_error = None, str(e)
+            curses.reset_prog_mode()
+            stdscr.refresh()
+            try:
+                curses.curs_set(0)
+            except Exception:
+                pass
+            app.status = "Opened Android player" if code == 0 else f"Could not launch {player_name}: {play_error}"
             return
     needs_mpv = bool(stream.get("origin") or stream.get("cookie") or provider == "FourKHdHub")
     use_mpv = app.player == "mpv" or needs_mpv
